@@ -1,0 +1,2101 @@
+import React, { useRef, useEffect, useState, useCallback } from 'react';
+import {
+  CadDrawingData,
+  CadEntity,
+  CadPoint,
+  DrawingUnit,
+} from '../../types/cad';
+import { CadTakeoffDraft, ConstructionActivityType, ConstructionElement, DPRRecord, FINISHING_ACTIVITY_SEQUENCE } from '../../types/project';
+import {
+  distanceBetween,
+  isEntityInSelectionBox,
+  pointToSegmentDistance,
+  polygonArea,
+  polygonCentroid,
+  polylineLength,
+} from '../../utils/cadGeometry';
+import { getEffectiveModelBounds, getUnitScaleFactor } from '../../utils/cadParser';
+import {
+
+  Maximize2,
+  ZoomIn,
+  ZoomOut,
+  MousePointer,
+  Hand,
+  Ruler,
+  Square,
+  Upload,
+  Layers,
+  HelpCircle,
+  Eye,
+  EyeOff,
+  Sparkles,
+  Sun,
+  Moon,
+  Palette,
+  Sliders,
+  Compass,
+  LocateFixed,
+  Crosshair,
+  X,
+} from 'lucide-react';
+
+export type CadTheme = 'dark' | 'blueprint' | 'paper';
+
+interface CadViewportProps {
+  drawing: CadDrawingData | null;
+  isLayersPanelVisible: boolean;
+  onToggleLayersPanel: () => void;
+  selectedEntity: CadEntity | null;
+  selectedEntities?: CadEntity[];
+  completedElements?: ConstructionElement[];
+  wallBoundaryHighlights?: { entityIds: string[]; status: DPRRecord['status']; activity: ConstructionActivityType }[];
+  selectedWallBoundary?: CadEntity[];
+  pendingTakeoff?: CadTakeoffDraft | null;
+  onSelectEntity: (entity: CadEntity | null) => void;
+  onSelectMultipleEntities?: (entities: CadEntity[]) => void;
+  onUpdateDrawing: (updated: CadDrawingData) => void;
+  onOpenClassifyModal?: () => void;
+  onOpenDwgGuide: () => void;
+  onLoadSample: (type: 'arch' | 'struct') => void;
+  onOpenSmartScan?: () => void;
+  onTakeoffReady?: (draft: CadTakeoffDraft) => void;
+  onSelectWallBoundary?: (entities: CadEntity[]) => void;
+}
+
+type CadTool = 'select' | 'wall_select' | 'pan' | 'measure_distance' | 'measure_area' | 'wall_takeoff' | 'area_takeoff';
+
+const wallTakeoffActivities: ConstructionActivityType[] = [
+  'Brickwork', 'Internal Wall Plaster', 'Wall Care Putty', 'Painting', 'Door and Window Fixing', 'External Plaster',
+];
+const areaTakeoffActivities: ConstructionActivityType[] = [
+  'Ceiling Plaster', 'Floor Tile', 'Corridor Granite', 'Skirting', 'Waterproofing', 'Sunken Filling', 'Screed', 'Plumbing', 'Toilet Flooring', 'Dado',
+];
+
+const entitySegments = (entity: CadEntity): [CadPoint, CadPoint][] => {
+  if (entity.startPoint && entity.endPoint) return [[entity.startPoint, entity.endPoint]];
+  if (!entity.vertices || entity.vertices.length < 2) return [];
+  const segments: [CadPoint, CadPoint][] = [];
+  for (let index = 0; index < entity.vertices.length - 1; index++) {
+    segments.push([entity.vertices[index], entity.vertices[index + 1]]);
+  }
+  if (entity.isClosed) segments.push([entity.vertices[entity.vertices.length - 1], entity.vertices[0]]);
+  return segments;
+};
+
+const projectPointToWallLine = (
+  drawing: CadDrawingData,
+  point: CadPoint,
+  tolerance: number,
+  preferredEntityId?: string
+): { point: CadPoint; entityId: string } | null => {
+  let closest: { point: CadPoint; entityId: string; distance: number } | null = null;
+
+  drawing.entities.forEach((entity) => {
+    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type) || !drawing.layers[entity.layer]?.visible) return;
+    if (preferredEntityId && entity.id !== preferredEntityId) return;
+
+    entitySegments(entity).forEach(([start, end]) => {
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const lengthSquared = dx * dx + dy * dy;
+      if (!lengthSquared) return;
+      const ratio = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
+      const projected = { x: start.x + ratio * dx, y: start.y + ratio * dy };
+      const distance = distanceBetween(point, projected);
+      if (distance <= tolerance && (!closest || distance < closest.distance)) {
+        closest = { point: projected, entityId: entity.id, distance };
+      }
+    });
+  });
+
+  return closest ? { point: closest.point, entityId: closest.entityId } : null;
+};
+
+const createWallFootprint = (start: CadPoint, end: CadPoint, thickness: number): CadPoint[] => {
+  const length = distanceBetween(start, end);
+  if (!length || !thickness) return [];
+  const normal = { x: -(end.y - start.y) / length, y: (end.x - start.x) / length };
+  const halfThickness = thickness / 2;
+  return [
+    { x: start.x + normal.x * halfThickness, y: start.y + normal.y * halfThickness },
+    { x: end.x + normal.x * halfThickness, y: end.y + normal.y * halfThickness },
+    { x: end.x - normal.x * halfThickness, y: end.y - normal.y * halfThickness },
+    { x: start.x - normal.x * halfThickness, y: start.y - normal.y * halfThickness },
+  ];
+};
+
+const getConnectedWallBoundary = (drawing: CadDrawingData, seed: CadEntity, pickedPoint: CadPoint): CadEntity[] => {
+  if (seed.type === 'LWPOLYLINE' || seed.type === 'POLYLINE') return [seed];
+  if (seed.type !== 'LINE' || !seed.startPoint || !seed.endPoint) return [seed];
+
+  const tolerance = Math.max(0.001, Math.min(Math.hypot(drawing.bounds.width, drawing.bounds.height) * 1e-7, 0.01));
+  const edges: { entity: CadEntity; start: CadPoint; end: CadPoint; length: number; startNode: number; endNode: number }[] = [];
+  const nodes: CadPoint[] = [];
+  const buckets = new Map<string, number[]>();
+  const bucketKey = (x: number, y: number) => `${x},${y}`;
+
+  const getNode = (point: CadPoint): number => {
+    const cellX = Math.floor(point.x / tolerance);
+    const cellY = Math.floor(point.y / tolerance);
+    for (let x = cellX - 1; x <= cellX + 1; x++) {
+      for (let y = cellY - 1; y <= cellY + 1; y++) {
+        for (const index of buckets.get(bucketKey(x, y)) || []) {
+          if (distanceBetween(nodes[index], point) <= tolerance) return index;
+        }
+      }
+    }
+    const index = nodes.push(point) - 1;
+    const key = bucketKey(cellX, cellY);
+    buckets.set(key, [...(buckets.get(key) || []), index]);
+    return index;
+  };
+
+  drawing.entities.forEach((entity) => {
+    if (entity.layer !== seed.layer || !drawing.layers[entity.layer]?.visible) return;
+    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type) || entity.isClosed) return;
+    entitySegments(entity).forEach(([start, end]) => {
+      const length = distanceBetween(start, end);
+      if (!length) return;
+      edges.push({ entity, start, end, length, startNode: getNode(start), endNode: getNode(end) });
+    });
+  });
+
+  const seedIndex = edges
+    .map((edge, index) => ({ index, distance: pointToSegmentDistance(pickedPoint, edge.start, edge.end) }))
+    .filter(({ index }) => edges[index].entity.id === seed.id)
+    .sort((a, b) => a.distance - b.distance)[0]?.index;
+  if (seedIndex === undefined) return [seed];
+
+  const seedEdge = edges[seedIndex];
+  const adjacency = new Map<number, number[]>();
+  edges.forEach((edge, index) => {
+    adjacency.set(edge.startNode, [...(adjacency.get(edge.startNode) || []), index]);
+    adjacency.set(edge.endNode, [...(adjacency.get(edge.endNode) || []), index]);
+  });
+
+  const distances = new Map<number, number>([[seedEdge.startNode, 0]]);
+  const previous = new Map<number, { node: number; edge: number }>();
+  const queue = [{ node: seedEdge.startNode, distance: 0 }];
+  while (queue.length) {
+    queue.sort((a, b) => a.distance - b.distance);
+    const current = queue.shift()!;
+    if (current.distance !== distances.get(current.node)) continue;
+    if (current.node === seedEdge.endNode) break;
+    for (const edgeIndex of adjacency.get(current.node) || []) {
+      if (edgeIndex === seedIndex) continue;
+      const edge = edges[edgeIndex];
+      const nextNode = edge.startNode === current.node ? edge.endNode : edge.startNode;
+      const nextDistance = current.distance + edge.length;
+      if (nextDistance < (distances.get(nextNode) ?? Infinity)) {
+        distances.set(nextNode, nextDistance);
+        previous.set(nextNode, { node: current.node, edge: edgeIndex });
+        queue.push({ node: nextNode, distance: nextDistance });
+      }
+    }
+  }
+
+  if (distances.has(seedEdge.endNode)) {
+    const boundary = new Map<string, CadEntity>([[seed.id, seed]]);
+    let node = seedEdge.endNode;
+    while (node !== seedEdge.startNode) {
+      const step = previous.get(node);
+      if (!step) break;
+      boundary.set(edges[step.edge].entity.id, edges[step.edge].entity);
+      node = step.node;
+    }
+    if (boundary.size > 1) return Array.from(boundary.values());
+  }
+
+  const seedDx = seedEdge.end.x - seedEdge.start.x;
+  const seedDy = seedEdge.end.y - seedEdge.start.y;
+  const connected = new Set<number>([seedIndex]);
+  const chainQueue = [seedIndex];
+  while (chainQueue.length) {
+    const edgeIndex = chainQueue.shift()!;
+    const edge = edges[edgeIndex];
+    for (const candidateIndex of [...(adjacency.get(edge.startNode) || []), ...(adjacency.get(edge.endNode) || [])]) {
+      if (connected.has(candidateIndex)) continue;
+      const candidate = edges[candidateIndex];
+      const dx = candidate.end.x - candidate.start.x;
+      const dy = candidate.end.y - candidate.start.y;
+      if (Math.abs(seedDx * dy - seedDy * dx) / (seedEdge.length * candidate.length) > 0.015) continue;
+      connected.add(candidateIndex);
+      chainQueue.push(candidateIndex);
+    }
+  }
+  return Array.from(new Map(Array.from(connected, (index) => [edges[index].entity.id, edges[index].entity])).values());
+};
+
+const estimateNearbyWallThickness = (drawing: CadDrawingData, start: CadPoint, end: CadPoint): number => {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const length = Math.hypot(dx, dy);
+  if (!length) return 0;
+  const offsets = new Map<number, number>();
+  const maxSearchDistance = Math.max(2, length * 0.15);
+
+  drawing.entities.forEach((entity) => {
+    entitySegments(entity).forEach(([a, b]) => {
+      const sx = b.x - a.x;
+      const sy = b.y - a.y;
+      const segmentLength = Math.hypot(sx, sy);
+      if (!segmentLength || Math.abs((dx * sy - dy * sx) / (length * segmentLength)) > 0.025) return;
+      const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const signedOffset = (dx * (midpoint.y - start.y) - dy * (midpoint.x - start.x)) / length;
+      const along = ((midpoint.x - start.x) * dx + (midpoint.y - start.y) * dy) / length;
+      if (Math.abs(signedOffset) < Math.max(0.01, length * 0.005) || Math.abs(signedOffset) > maxSearchDistance) return;
+      if (along < -segmentLength * 0.25 || along > length + segmentLength * 0.25) return;
+      const side = Math.sign(signedOffset);
+      const previous = offsets.get(side);
+      if (previous === undefined || Math.abs(signedOffset) < Math.abs(previous)) offsets.set(side, signedOffset);
+    });
+  });
+
+  const positive = offsets.get(1);
+  const negative = offsets.get(-1);
+  if (positive !== undefined && negative !== undefined) return Math.abs(positive) + Math.abs(negative);
+  return Math.abs(positive ?? negative ?? 0);
+};
+
+export const CadViewport: React.FC<CadViewportProps> = ({
+  drawing,
+  isLayersPanelVisible,
+  onToggleLayersPanel,
+  selectedEntity,
+  selectedEntities = [],
+  completedElements = [],
+  wallBoundaryHighlights = [],
+  selectedWallBoundary = [],
+  pendingTakeoff = null,
+  onSelectEntity,
+  onSelectMultipleEntities,
+  onUpdateDrawing,
+  onOpenClassifyModal,
+  onOpenDwgGuide,
+  onLoadSample,
+  onOpenSmartScan,
+  onTakeoffReady,
+  onSelectWallBoundary,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Viewport Transform State
+  const [scale, setScale] = useState<number>(30); // pixels per drawing unit
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 50, y: 50 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Box Selection State (AutoCAD Window vs Crossing)
+  const [isBoxSelecting, setIsBoxSelecting] = useState<boolean>(false);
+  const [boxStart, setBoxStart] = useState<CadPoint | null>(null);
+  const [boxCurrent, setBoxCurrent] = useState<CadPoint | null>(null);
+
+  // Tools & Measurement State
+  const [activeTool, setActiveTool] = useState<CadTool>('select');
+  const [pendingTakeoffMode, setPendingTakeoffMode] = useState<'wall_takeoff' | 'area_takeoff' | null>(null);
+  const [activeActivityLayer, setActiveActivityLayer] = useState<ConstructionActivityType>('Brickwork');
+  const [hoverEntity, setHoverEntity] = useState<CadEntity | null>(null);
+  const [cursorPos, setCursorPos] = useState<CadPoint>({ x: 0, y: 0 });
+  const [snapPoint, setSnapPoint] = useState<CadPoint | null>(null);
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const [gridEnabled, setGridEnabled] = useState<boolean>(true);
+
+  // Drawing Reading Modes
+  const [theme, setTheme] = useState<CadTheme>('dark');
+  const [lineWeightMultiplier, setLineWeightMultiplier] = useState<number>(1);
+  const [showDimensions, setShowDimensions] = useState<boolean>(true);
+  const [showCadText, setShowCadText] = useState<boolean>(false);
+  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [isLayersDropdownOpen, setIsLayersDropdownOpen] = useState<boolean>(false);
+
+  // Interactive Measurement Points
+  const [distancePoints, setDistancePoints] = useState<CadPoint[]>([]);
+  const [areaPoints, setAreaPoints] = useState<CadPoint[]>([]);
+  const [takeoffPoints, setTakeoffPoints] = useState<CadPoint[]>([]);
+  const [wallTakeoffEntityId, setWallTakeoffEntityId] = useState<string | undefined>(undefined);
+  const [wallThicknessEstimate, setWallThicknessEstimate] = useState(0);
+  const [lastMeasurement, setLastMeasurement] = useState<string | null>(null);
+
+  // Drawing Units
+  const [currentUnit, setCurrentUnit] = useState<DrawingUnit>(drawing?.units || 'm');
+
+  useEffect(() => {
+    if (drawing) {
+      setCurrentUnit(drawing.units);
+    }
+  }, [drawing]);
+
+  // World to Screen Transform
+  const worldToScreen = useCallback(
+    (point: CadPoint, canvasHeight: number): { x: number; y: number } => {
+      return {
+        x: point.x * scale + offset.x,
+        y: canvasHeight - (point.y * scale + offset.y),
+      };
+    },
+    [scale, offset]
+  );
+
+  // Screen to World Transform
+  const screenToWorld = useCallback(
+    (screenX: number, screenY: number, canvasHeight: number): CadPoint => {
+      return {
+        x: (screenX - offset.x) / scale,
+        y: (canvasHeight - screenY - offset.y) / scale,
+      };
+    },
+    [scale, offset]
+  );
+
+  // Fit to Screen: Building (Model Cluster) or Full Drawing Extents
+  const handleFitExtents = useCallback(
+    (target: 'building' | 'all' = 'building') => {
+      if (!drawing || !containerRef.current) return;
+      const { width: containerWidth, height: containerHeight } = containerRef.current.getBoundingClientRect();
+      const bounds = target === 'building' ? getEffectiveModelBounds(drawing) : drawing.bounds;
+      const { minX, minY, maxX, maxY, width: docWidth, height: docHeight } = bounds;
+
+      if (docWidth <= 0 || docHeight <= 0) return;
+
+      const padding = 60;
+      const availableWidth = Math.max(100, containerWidth - padding * 2);
+      const availableHeight = Math.max(100, containerHeight - padding * 2);
+
+      const scaleX = availableWidth / docWidth;
+      const scaleY = availableHeight / docHeight;
+      const newScale = Math.min(scaleX, scaleY);
+
+      const midX = (minX + maxX) / 2;
+      const midY = (minY + maxY) / 2;
+
+      const newOffsetX = containerWidth / 2 - midX * newScale;
+      const newOffsetY = containerHeight / 2 - midY * newScale;
+
+      setScale(newScale);
+      setOffset({ x: newOffsetX, y: newOffsetY });
+    },
+    [drawing]
+  );
+
+  // Center Drawing directly at current zoom scale
+  const handleCenterDrawing = useCallback(() => {
+    if (!drawing || !containerRef.current) return;
+    const { width: containerWidth, height: containerHeight } = containerRef.current.getBoundingClientRect();
+    const bounds = getEffectiveModelBounds(drawing);
+    const { minX, minY, maxX, maxY, width: docWidth, height: docHeight } = bounds;
+
+    if (docWidth <= 0 || docHeight <= 0) return;
+
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+
+    const newOffsetX = containerWidth / 2 - midX * scale;
+    const newOffsetY = containerHeight / 2 - midY * scale;
+
+    setOffset({ x: newOffsetX, y: newOffsetY });
+  }, [drawing, scale]);
+
+  useEffect(() => {
+    if (drawing) {
+      handleFitExtents('building');
+    }
+  }, [drawing?.id, handleFitExtents]);
+
+
+  // Snapping logic
+  const findSnapPoint = useCallback(
+    (worldP: CadPoint): CadPoint | null => {
+      if (!drawing || !snapEnabled) return null;
+      const snapThresholdWorld = 12 / scale;
+      let closest: CadPoint | null = null;
+      let minDistance = snapThresholdWorld;
+
+      for (const ent of drawing.entities) {
+        if (!drawing.layers[ent.layer]?.visible) continue;
+
+        if (ent.vertices) {
+          for (const v of ent.vertices) {
+            const d = distanceBetween(worldP, v);
+            if (d < minDistance) {
+              minDistance = d;
+              closest = v;
+            }
+          }
+        }
+        if (ent.center) {
+          const d = distanceBetween(worldP, ent.center);
+          if (d < minDistance) {
+            minDistance = d;
+            closest = ent.center;
+          }
+        }
+      }
+      return closest;
+    },
+    [drawing, snapEnabled, scale]
+  );
+
+  // Hit-testing single entity
+  const getEntityAt = useCallback(
+    (worldP: CadPoint): CadEntity | null => {
+      if (!drawing) return null;
+      const threshold = 10 / scale;
+
+      for (let i = drawing.entities.length - 1; i >= 0; i--) {
+        const ent = drawing.entities[i];
+        if (!drawing.layers[ent.layer]?.visible) continue;
+
+        if (ent.type === 'LINE' && ent.startPoint && ent.endPoint) {
+          const dist = pointToSegmentDistance(worldP, ent.startPoint, ent.endPoint);
+          if (dist <= threshold) return ent;
+        } else if ((ent.type === 'LWPOLYLINE' || ent.type === 'POLYLINE') && ent.vertices) {
+          const count = ent.vertices.length;
+          for (let j = 0; j < (ent.isClosed ? count : count - 1); j++) {
+            const p1 = ent.vertices[j];
+            const p2 = ent.vertices[(j + 1) % count];
+            const dist = pointToSegmentDistance(worldP, p1, p2);
+            if (dist <= threshold) return ent;
+          }
+        } else if (ent.type === 'CIRCLE' && ent.center && ent.radius !== undefined) {
+          const d = distanceBetween(worldP, ent.center);
+          if (Math.abs(d - ent.radius) <= threshold || d <= ent.radius) return ent;
+        } else if (ent.type === 'ARC' && ent.center && ent.radius !== undefined) {
+          const d = distanceBetween(worldP, ent.center);
+          if (Math.abs(d - ent.radius) <= threshold) return ent;
+        } else if (ent.type === 'SOLID' && ent.vertices) {
+          const count = ent.vertices.length;
+          for (let j = 0; j < count; j++) {
+            const p1 = ent.vertices[j];
+            const p2 = ent.vertices[(j + 1) % count];
+            const dist = pointToSegmentDistance(worldP, p1, p2);
+            if (dist <= threshold) return ent;
+          }
+        } else if ((ent.type === 'TEXT' || ent.type === 'MTEXT') && ent.startPoint) {
+          const d = distanceBetween(worldP, ent.startPoint);
+          if (d <= threshold * 3) return ent;
+        }
+      }
+      return null;
+    },
+    [drawing, scale]
+  );
+
+  // Color theme palettes
+  const themeColors = {
+    dark: {
+      bg: '#0a0f1d',
+      grid: '#1e293b40',
+      axis: '#334155',
+      defaultLine: '#94a3b8',
+      text: '#e2e8f0',
+      selection: '#22d3ee',
+      hover: '#f59e0b',
+    },
+    blueprint: {
+      bg: '#081b29',
+      grid: '#10375460',
+      axis: '#134e78',
+      defaultLine: '#38bdf8',
+      text: '#e0f2fe',
+      selection: '#facc15',
+      hover: '#4ade80',
+    },
+    paper: {
+      bg: '#ffffff',
+      grid: '#e2e8f080',
+      axis: '#cbd5e1',
+      defaultLine: '#0f172a',
+      text: '#0f172a',
+      selection: '#0284c7',
+      hover: '#d97706',
+    },
+  }[theme];
+
+  // Main Render Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = canvas.width;
+    const height = canvas.height;
+
+    // Clear Canvas with selected theme background
+    ctx.fillStyle = themeColors.bg;
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle CAD Grid (scale-adaptive to guarantee high performance and clean spacing)
+    if (gridEnabled) {
+      ctx.save();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = themeColors.grid;
+
+      const targetPixels = 50;
+      const rawWorldStep = targetPixels / Math.max(1e-9, scale);
+      const power = Math.pow(10, Math.floor(Math.log10(Math.max(1e-8, rawWorldStep))));
+      const normalized = rawWorldStep / power;
+      let stepMultiplier = 1;
+      if (normalized > 5) stepMultiplier = 10;
+      else if (normalized > 2) stepMultiplier = 5;
+      else if (normalized > 1) stepMultiplier = 2;
+      const gridStepWorld = stepMultiplier * power;
+      const gridStepScreen = gridStepWorld * scale;
+
+      if (gridStepScreen >= 20) {
+        const startX = ((offset.x % gridStepScreen) + gridStepScreen) % gridStepScreen;
+        for (let x = startX; x < width; x += gridStepScreen) {
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, height);
+          ctx.stroke();
+        }
+
+        const startY = (((height - offset.y) % gridStepScreen) + gridStepScreen) % gridStepScreen;
+        for (let y = startY; y < height; y += gridStepScreen) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(width, y);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    if (!drawing) {
+      ctx.fillStyle = theme === 'paper' ? '#64748b' : '#94a3b8';
+      ctx.font = '14px Plus Jakarta Sans, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('No CAD drawing loaded. Upload a DXF file or load sample floor plan.', width / 2, height / 2);
+      return;
+    }
+
+    const completedCadEntityIds = new Set<string>();
+    const completedFootprints: CadPoint[][] = [];
+    const savedWallStatusByEntity = new Map<string, DPRRecord['status']>();
+    wallBoundaryHighlights.filter((highlight) => highlight.activity === activeActivityLayer).forEach(({ entityIds, status }) => {
+      entityIds.forEach((entityId) => savedWallStatusByEntity.set(entityId, status));
+    });
+
+    completedElements.forEach((element) => {
+      if (!element.completedActivities?.includes(activeActivityLayer)) return;
+      if (element.cadHighlightGeometry && element.cadHighlightGeometry.length >= 3) {
+        completedFootprints.push(element.cadHighlightGeometry);
+        return;
+      }
+
+      if (element.category === 'Wall' && element.cadEntityId) {
+        const sourceEntity = drawing.entities.find((entity) => entity.id === element.cadEntityId);
+        const thickness = (element.siteWidth || element.siteThickness || 0.23) / getUnitScaleFactor(drawing.units);
+        const footprints = sourceEntity
+          ? entitySegments(sourceEntity).map(([start, end]) => createWallFootprint(start, end, thickness)).filter((points) => points.length === 4)
+          : [];
+        if (footprints.length) {
+          completedFootprints.push(...footprints);
+          return;
+        }
+      }
+
+      if (element.cadEntityId) completedCadEntityIds.add(element.cadEntityId);
+    });
+
+    completedFootprints.forEach((footprint) => {
+      ctx.save();
+      ctx.beginPath();
+      footprint.forEach((point, index) => {
+        const screenPoint = worldToScreen(point, height);
+        if (index === 0) ctx.moveTo(screenPoint.x, screenPoint.y);
+        else ctx.lineTo(screenPoint.x, screenPoint.y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(74, 222, 128, 0.22)';
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 2.5;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    if (pendingTakeoff?.highlightGeometry && pendingTakeoff.highlightGeometry.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      pendingTakeoff.highlightGeometry.forEach((point, index) => {
+        const screenPoint = worldToScreen(point, height);
+        if (index === 0) ctx.moveTo(screenPoint.x, screenPoint.y);
+        else ctx.lineTo(screenPoint.x, screenPoint.y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = pendingTakeoff.mode === 'wall' ? 'rgba(34, 211, 238, 0.24)' : 'rgba(52, 211, 153, 0.18)';
+      ctx.strokeStyle = pendingTakeoff.mode === 'wall' ? '#22d3ee' : '#34d399';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Render CAD Entities
+    drawing.entities.forEach((ent) => {
+      const layer = drawing.layers[ent.layer];
+      if (layer && !layer.visible) return;
+
+      const isSelected = selectedEntity?.id === ent.id || selectedEntities.some((e) => e.id === ent.id);
+      const isHovered = hoverEntity?.id === ent.id;
+      const isCompleted = completedCadEntityIds.has(ent.id);
+
+      ctx.save();
+
+      const baseWeight = (ent.lineWeight || 1.2) * lineWeightMultiplier;
+
+      if (isSelected) {
+        ctx.strokeStyle = themeColors.selection;
+        ctx.lineWidth = Math.max(3, baseWeight * 2);
+        ctx.shadowColor = themeColors.selection;
+        ctx.shadowBlur = 6;
+      } else if (isHovered) {
+        ctx.strokeStyle = themeColors.hover;
+        ctx.lineWidth = Math.max(2.2, baseWeight * 1.5);
+      } else if (isCompleted) {
+        ctx.strokeStyle = '#4ade80';
+        ctx.lineWidth = Math.max(2.5, baseWeight * 1.8);
+        ctx.shadowColor = '#4ade80';
+        ctx.shadowBlur = 4;
+      } else {
+        // Priority: Layer live color -> Entity override color -> Theme default
+        let strokeColor = layer?.color || ent.color || themeColors.defaultLine;
+        if (theme === 'paper') {
+          if (strokeColor === '#F8FAFC' || strokeColor === '#FFFFFF' || strokeColor.toLowerCase() === '#ffffff') {
+            strokeColor = '#1e293b';
+          }
+        } else if (theme === 'dark' || theme === 'blueprint') {
+          if (strokeColor === '#000000' || strokeColor === '#0f172a' || strokeColor.toLowerCase() === '#000000') {
+            strokeColor = '#f8fafc';
+          }
+        }
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = baseWeight;
+      }
+
+      switch (ent.type) {
+        case 'LINE': {
+          if (ent.startPoint && ent.endPoint) {
+            const p1 = worldToScreen(ent.startPoint, height);
+            const p2 = worldToScreen(ent.endPoint, height);
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
+
+            // Dimension Annotation Overlay
+            if (showDimensions && ent.length && ent.length > 1.2 && scale > 18) {
+              const midX = (p1.x + p2.x) / 2;
+              const midY = (p1.y + p2.y) / 2;
+              ctx.save();
+              ctx.fillStyle = theme === 'paper' ? '#475569' : '#38bdf8';
+              ctx.font = '10px JetBrains Mono, monospace';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'bottom';
+              ctx.fillText(`${ent.length.toFixed(2)}${currentUnit}`, midX, midY - 2);
+              ctx.restore();
+            }
+          }
+          break;
+        }
+
+        case 'LWPOLYLINE':
+        case 'POLYLINE': {
+          if (ent.vertices && ent.vertices.length > 0) {
+            ctx.beginPath();
+            const first = worldToScreen(ent.vertices[0], height);
+            ctx.moveTo(first.x, first.y);
+            for (let i = 1; i < ent.vertices.length; i++) {
+              const p = worldToScreen(ent.vertices[i], height);
+              ctx.lineTo(p.x, p.y);
+            }
+            if (ent.isClosed) {
+              ctx.closePath();
+              if (isSelected || isCompleted) {
+                ctx.fillStyle = isCompleted ? 'rgba(74, 222, 128, 0.2)' : theme === 'paper' ? '#0284c720' : '#06b6d415';
+                ctx.fill();
+              }
+            }
+            ctx.stroke();
+
+            // Dimension Area Tag in Centroid
+            if (showDimensions && ent.isClosed && ent.area && ent.area > 2.0 && scale > 16) {
+              const c = polygonCentroid(ent.vertices);
+              const cs = worldToScreen(c, height);
+              ctx.save();
+              ctx.fillStyle = theme === 'paper' ? '#0f766e' : '#34d399';
+              ctx.font = 'bold 10px JetBrains Mono, monospace';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(`${ent.area.toFixed(1)}${currentUnit}²`, cs.x, cs.y);
+              ctx.restore();
+            }
+          }
+          break;
+        }
+
+        case 'CIRCLE': {
+          if (ent.center && ent.radius !== undefined) {
+            const c = worldToScreen(ent.center, height);
+            const r = ent.radius * scale;
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+            if (isSelected) {
+              ctx.fillStyle = '#06b6d415';
+              ctx.fill();
+            }
+            ctx.stroke();
+          }
+          break;
+        }
+
+        case 'ARC': {
+          if (ent.center && ent.radius !== undefined && ent.startAngle !== undefined && ent.endAngle !== undefined) {
+            const c = worldToScreen(ent.center, height);
+            const r = ent.radius * scale;
+            const canvasStartAngle = -ent.endAngle;
+            const canvasEndAngle = -ent.startAngle;
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, r, canvasStartAngle, canvasEndAngle);
+            ctx.stroke();
+          }
+          break;
+        }
+
+        case 'SOLID':
+        case 'TRACE': {
+          if (ent.vertices && ent.vertices.length >= 3) {
+            ctx.beginPath();
+            const first = worldToScreen(ent.vertices[0], height);
+            ctx.moveTo(first.x, first.y);
+            for (let i = 1; i < ent.vertices.length; i++) {
+              const p = worldToScreen(ent.vertices[i], height);
+              ctx.lineTo(p.x, p.y);
+            }
+            ctx.closePath();
+            const solidFillColor = layer?.color || ent.color || '#f59e0b';
+            ctx.fillStyle = solidFillColor.startsWith('#') && solidFillColor.length === 7 ? `${solidFillColor}40` : solidFillColor;
+            ctx.fill();
+            ctx.stroke();
+          }
+          break;
+        }
+
+        case 'TEXT':
+        case 'MTEXT': {
+          if (ent.startPoint && ent.text && (showCadText || isSelected)) {
+            const p = worldToScreen(ent.startPoint, height);
+            const textFillColor = theme === 'paper' ? '#0f172a' : (layer?.color || ent.color || themeColors.text);
+            ctx.fillStyle = textFillColor;
+            ctx.font = '11px JetBrains Mono, monospace';
+            ctx.fillText(ent.text, p.x, p.y);
+          }
+          break;
+        }
+
+        case 'DIMENSION': {
+          if (ent.startPoint && ent.endPoint) {
+            const p1 = worldToScreen(ent.startPoint, height);
+            const p2 = worldToScreen(ent.endPoint, height);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
+            if (ent.text) {
+              ctx.fillStyle = '#38bdf8';
+              ctx.font = '10px JetBrains Mono, monospace';
+              ctx.fillText(ent.text, (p1.x + p2.x) / 2, (p1.y + p2.y) / 2 - 4);
+            }
+          }
+          break;
+        }
+      }
+
+      ctx.restore();
+    });
+
+    const drawBoundaryOverlay = (entityIds: Set<string>, color: string, lineWidth: number) => {
+      drawing.entities.forEach((entity) => {
+        if (!entityIds.has(entity.id) || !drawing.layers[entity.layer]?.visible) return;
+        ctx.save();
+        ctx.beginPath();
+        if (entity.startPoint && entity.endPoint) {
+          const start = worldToScreen(entity.startPoint, height);
+          const end = worldToScreen(entity.endPoint, height);
+          ctx.moveTo(start.x, start.y);
+          ctx.lineTo(end.x, end.y);
+        } else if (entity.vertices?.length) {
+          entity.vertices.forEach((vertex, index) => {
+            const point = worldToScreen(vertex, height);
+            if (index === 0) ctx.moveTo(point.x, point.y);
+            else ctx.lineTo(point.x, point.y);
+          });
+          if (entity.isClosed) ctx.closePath();
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.restore();
+      });
+    };
+
+    const inProgressWallIds = new Set<string>();
+    const completedWallIds = new Set<string>();
+    wallBoundaryHighlights.filter((highlight) => highlight.activity === activeActivityLayer).forEach(({ entityIds, status }) => {
+      if (status === 'In Progress') entityIds.forEach((id) => inProgressWallIds.add(id));
+      if (status === 'Completed' || status === 'Verified') entityIds.forEach((id) => completedWallIds.add(id));
+    });
+    drawBoundaryOverlay(inProgressWallIds, '#f59e0b', 3);
+    drawBoundaryOverlay(completedWallIds, '#4ade80', 3.2);
+    drawBoundaryOverlay(
+      new Set(selectedWallBoundary.map((entity) => entity.id).filter((id) => !savedWallStatusByEntity.has(id))),
+      '#22d3ee',
+      3.5
+    );
+
+    if (takeoffPoints.length >= 2) {
+      const start = takeoffPoints[0];
+      const end = takeoffPoints[1];
+      const segmentLength = distanceBetween(start, end);
+      const thickness = wallThicknessEstimate || 0.23 / getUnitScaleFactor(currentUnit);
+      const normal = { x: -(end.y - start.y) / segmentLength, y: (end.x - start.x) / segmentLength };
+      const half = thickness / 2;
+      const corners = [
+        { x: start.x + normal.x * half, y: start.y + normal.y * half },
+        { x: end.x + normal.x * half, y: end.y + normal.y * half },
+        { x: end.x - normal.x * half, y: end.y - normal.y * half },
+        { x: start.x - normal.x * half, y: start.y - normal.y * half },
+      ].map((point) => worldToScreen(point, height));
+      ctx.save();
+      ctx.beginPath();
+      corners.forEach((point, index) => index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y));
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (takeoffPoints.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      takeoffPoints.forEach((point, index) => {
+        const screenPoint = worldToScreen(point, height);
+        if (index === 0) ctx.moveTo(screenPoint.x, screenPoint.y);
+        else ctx.lineTo(screenPoint.x, screenPoint.y);
+      });
+      if (activeTool === 'area_takeoff') {
+        const cursor = worldToScreen(snapPoint || cursorPos, height);
+        ctx.lineTo(cursor.x, cursor.y);
+      } else {
+        ctx.closePath();
+      }
+      ctx.strokeStyle = '#34d399';
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw AutoCAD-style Selection Box (Window vs Crossing)
+    if (isBoxSelecting && boxStart && boxCurrent) {
+      ctx.save();
+      const pStartScreen = worldToScreen(boxStart, height);
+      const pCurrScreen = worldToScreen(boxCurrent, height);
+
+      const minX = Math.min(pStartScreen.x, pCurrScreen.x);
+      const minY = Math.min(pStartScreen.y, pCurrScreen.y);
+      const boxW = Math.abs(pCurrScreen.x - pStartScreen.x);
+      const boxH = Math.abs(pCurrScreen.y - pStartScreen.y);
+
+      // Drag right = Window Selection (Blue), Drag left = Crossing Selection (Green)
+      const isWindowSelection = pCurrScreen.x >= pStartScreen.x;
+
+      if (isWindowSelection) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.15)';
+        ctx.strokeStyle = '#0284c7';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([]);
+      } else {
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.15)';
+        ctx.strokeStyle = '#16a34a';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+      }
+
+      ctx.fillRect(minX, minY, boxW, boxH);
+      ctx.strokeRect(minX, minY, boxW, boxH);
+      ctx.restore();
+    }
+
+    // Distance Measurement Tool preview
+    if (activeTool === 'measure_distance' && distancePoints.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+
+      const p1Screen = worldToScreen(distancePoints[0], height);
+      const p2World = snapPoint || cursorPos;
+      const p2Screen = worldToScreen(p2World, height);
+
+      ctx.beginPath();
+      ctx.moveTo(p1Screen.x, p1Screen.y);
+      ctx.lineTo(p2Screen.x, p2Screen.y);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(p1Screen.x, p1Screen.y, 4, 0, Math.PI * 2);
+      ctx.arc(p2Screen.x, p2Screen.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      const dist = distanceBetween(distancePoints[0], p2World);
+      const midX = (p1Screen.x + p2Screen.x) / 2;
+      const midY = (p1Screen.y + p2Screen.y) / 2 - 10;
+
+      ctx.fillStyle = theme === 'paper' ? '#ffffff' : '#0f172a';
+      ctx.fillRect(midX - 35, midY - 10, 70, 20);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.strokeRect(midX - 35, midY - 10, 70, 20);
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = 'bold 11px JetBrains Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${dist.toFixed(3)} ${currentUnit}`, midX, midY);
+
+      ctx.restore();
+    }
+
+    // Area Measurement Tool preview
+    if (activeTool === 'measure_area' && areaPoints.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#34d399';
+      ctx.fillStyle = '#34d39920';
+      ctx.lineWidth = 1.8;
+
+      ctx.beginPath();
+      const first = worldToScreen(areaPoints[0], height);
+      ctx.moveTo(first.x, first.y);
+
+      for (let i = 1; i < areaPoints.length; i++) {
+        const p = worldToScreen(areaPoints[i], height);
+        ctx.lineTo(p.x, p.y);
+      }
+
+      const currWorld = snapPoint || cursorPos;
+      const currScreen = worldToScreen(currWorld, height);
+      ctx.lineTo(currScreen.x, currScreen.y);
+
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#34d399';
+      areaPoints.forEach((pt) => {
+        const sc = worldToScreen(pt, height);
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      const tempPolygon = [...areaPoints, currWorld];
+      const calcArea = polygonArea(tempPolygon);
+      ctx.fillStyle = '#064e3b';
+      ctx.fillRect(currScreen.x + 10, currScreen.y - 25, 110, 24);
+      ctx.strokeStyle = '#34d399';
+      ctx.strokeRect(currScreen.x + 10, currScreen.y - 25, 110, 24);
+
+      ctx.fillStyle = '#a7f3d0';
+      ctx.font = 'bold 11px JetBrains Mono, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`Area: ${calcArea.toFixed(2)} ${currentUnit}²`, currScreen.x + 16, currScreen.y - 13);
+
+      ctx.restore();
+    }
+
+    // Snap Cursor Marker
+    if (snapPoint) {
+      const spScreen = worldToScreen(snapPoint, height);
+      ctx.save();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(spScreen.x - 6, spScreen.y - 6, 12, 12);
+      ctx.restore();
+    }
+
+    // Mini-Map Radar in bottom right corner
+    const mapBounds = getEffectiveModelBounds(drawing);
+    if (showMinimap && mapBounds.width > 0 && mapBounds.height > 0) {
+      ctx.save();
+      const mapWidth = 130;
+      const mapHeight = 90;
+      const mapX = width - mapWidth - 12;
+      const mapY = height - mapHeight - 34;
+
+      ctx.fillStyle = theme === 'paper' ? '#f1f5f9' : '#090d16cc';
+      ctx.fillRect(mapX, mapY, mapWidth, mapHeight);
+      ctx.strokeStyle = theme === 'paper' ? '#cbd5e1' : '#1e293b';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(mapX, mapY, mapWidth, mapHeight);
+
+      // Scale drawing into minimap
+      const scaleMapX = (mapWidth - 16) / mapBounds.width;
+      const scaleMapY = (mapHeight - 16) / mapBounds.height;
+      const mapScale = Math.min(scaleMapX, scaleMapY);
+
+      const mapOriginX = mapX + 8 + (mapWidth - 16 - mapBounds.width * mapScale) / 2;
+      const mapOriginY = mapY + 8 + (mapHeight - 16 - mapBounds.height * mapScale) / 2;
+
+      // Draw thumbnail lines
+      ctx.strokeStyle = theme === 'paper' ? '#94a3b8' : '#38bdf860';
+      ctx.lineWidth = 0.8;
+      drawing.entities.slice(0, 150).forEach((ent) => {
+        if (ent.startPoint && ent.endPoint) {
+          const x1 = mapOriginX + (ent.startPoint.x - mapBounds.minX) * mapScale;
+          const y1 = mapOriginY + (mapBounds.maxY - ent.startPoint.y) * mapScale;
+          const x2 = mapOriginX + (ent.endPoint.x - mapBounds.minX) * mapScale;
+          const y2 = mapOriginY + (mapBounds.maxY - ent.endPoint.y) * mapScale;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+        }
+      });
+
+      // Viewport frustum rectangle
+      const vMinWorld = screenToWorld(0, height, height);
+      const vMaxWorld = screenToWorld(width, 0, height);
+
+      const vX = mapOriginX + (vMinWorld.x - mapBounds.minX) * mapScale;
+      const vY = mapOriginY + (mapBounds.maxY - vMaxWorld.y) * mapScale;
+      const vW = (vMaxWorld.x - vMinWorld.x) * mapScale;
+      const vH = (vMaxWorld.y - vMinWorld.y) * mapScale;
+
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(vX, vY, vW, vH);
+
+      ctx.restore();
+    }
+  }, [
+    drawing,
+    scale,
+    offset,
+    gridEnabled,
+    completedElements,
+    wallBoundaryHighlights,
+    selectedWallBoundary,
+    pendingTakeoff,
+    activeActivityLayer,
+    selectedEntity,
+    selectedEntities,
+    hoverEntity,
+    activeTool,
+    distancePoints,
+    areaPoints,
+    cursorPos,
+    snapPoint,
+    currentUnit,
+    theme,
+    lineWeightMultiplier,
+    showDimensions,
+    showCadText,
+    showMinimap,
+    isBoxSelecting,
+    boxStart,
+    boxCurrent,
+    takeoffPoints,
+    wallThicknessEstimate,
+    worldToScreen,
+    screenToWorld,
+    themeColors,
+  ]);
+
+  // Handle Resize
+  useEffect(() => {
+    const handleResize = () => {
+      if (!canvasRef.current || !containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      canvasRef.current.width = rect.width;
+      canvasRef.current.height = rect.height;
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  // Mouse Wheel Zoom
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    if (!canvasRef.current) return;
+    const canvasHeight = canvasRef.current.height;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+
+    const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
+    const minScale = 0.000005;
+    const maxScale = 50000;
+    const newScale = Math.min(Math.max(scale * zoomFactor, minScale), maxScale);
+
+    const worldBefore = screenToWorld(mouseX, mouseY, canvasHeight);
+    const newOffsetX = mouseX - worldBefore.x * newScale;
+    const newOffsetY = canvasHeight - mouseY - worldBefore.y * newScale;
+
+    setScale(newScale);
+    setOffset({ x: newOffsetX, y: newOffsetY });
+  };
+
+  // Mouse Down
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (!canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const canvasHeight = canvasRef.current.height;
+
+    if (e.button === 1 || activeTool === 'pan' || e.shiftKey) {
+      setIsPanning(true);
+      setPanStart({ x: mouseX - offset.x, y: canvasHeight - mouseY - offset.y });
+      return;
+    }
+
+    if (e.button === 0) {
+      const worldP = snapPoint || screenToWorld(mouseX, mouseY, canvasHeight);
+
+      if (activeTool === 'wall_takeoff') {
+        const wallPick = drawing
+          ? projectPointToWallLine(drawing, worldP, 12 / scale, takeoffPoints.length === 1 ? wallTakeoffEntityId : undefined)
+          : null;
+        const wallPoint = wallPick?.point || worldP;
+        if (takeoffPoints.length === 0 || takeoffPoints.length >= 2) {
+          setTakeoffPoints([wallPoint]);
+          setWallTakeoffEntityId(wallPick?.entityId);
+          setWallThicknessEstimate(0);
+        } else if (drawing) {
+          const start = takeoffPoints[0];
+          const measuredLength = distanceBetween(start, wallPoint);
+          const thickness = estimateNearbyWallThickness(drawing, start, wallPoint);
+          const unitFactor = getUnitScaleFactor(currentUnit);
+          const hit = drawing.entities.find((entity) => entity.id === (wallTakeoffEntityId || wallPick?.entityId)) || getEntityAt(start);
+          const wallNormal = { x: -(wallPoint.y - start.y) / measuredLength, y: (wallPoint.x - start.x) / measuredLength };
+          const halfThickness = (thickness || 0.23 / unitFactor) / 2;
+          const highlightGeometry = [
+            { x: start.x + wallNormal.x * halfThickness, y: start.y + wallNormal.y * halfThickness },
+            { x: wallPoint.x + wallNormal.x * halfThickness, y: wallPoint.y + wallNormal.y * halfThickness },
+            { x: wallPoint.x - wallNormal.x * halfThickness, y: wallPoint.y - wallNormal.y * halfThickness },
+            { x: start.x - wallNormal.x * halfThickness, y: start.y - wallNormal.y * halfThickness },
+          ];
+          setTakeoffPoints([start, wallPoint]);
+          setWallThicknessEstimate(thickness);
+          setActiveTool('select');
+          onTakeoffReady?.({
+            mode: 'wall',
+            activity: activeActivityLayer,
+            highlightGeometry,
+            cadEntityId: wallTakeoffEntityId || wallPick?.entityId || hit?.id,
+            length: measuredLength * unitFactor,
+            area: 0,
+            perimeter: measuredLength * 2 * unitFactor,
+            estimatedThickness: thickness * unitFactor,
+            cadLayer: hit?.layer || 'CAD',
+          });
+          setTakeoffPoints([]);
+          setWallTakeoffEntityId(undefined);
+        }
+      } else if (activeTool === 'area_takeoff') {
+        const closeTolerance = 8 / scale;
+        if (takeoffPoints.length >= 3 && distanceBetween(takeoffPoints[0], worldP) <= closeTolerance && drawing) {
+          const unitFactor = getUnitScaleFactor(currentUnit);
+          const measuredArea = polygonArea(takeoffPoints) * unitFactor * unitFactor;
+          const measuredPerimeter = polylineLength(takeoffPoints, true) * unitFactor;
+          const hit = getEntityAt(takeoffPoints[0]);
+          setActiveTool('select');
+          onTakeoffReady?.({ mode: 'area', activity: activeActivityLayer, highlightGeometry: takeoffPoints, length: 0, area: measuredArea, perimeter: measuredPerimeter, estimatedThickness: 0, cadLayer: hit?.layer || 'CAD' });
+          setTakeoffPoints([]);
+        } else {
+          setTakeoffPoints((points) => [...points, worldP]);
+        }
+      } else if (activeTool === 'select') {
+        onSelectWallBoundary?.([]);
+        const hit = getEntityAt(worldP);
+        if (hit) {
+          onSelectEntity(hit);
+        } else {
+          // Click on empty space: start box selection
+          setIsBoxSelecting(true);
+          setBoxStart(worldP);
+          setBoxCurrent(worldP);
+          onSelectEntity(null);
+        }
+      } else if (activeTool === 'wall_select') {
+        const hit = getEntityAt(worldP);
+        if (hit && drawing && ['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(hit.type)) {
+          const boundary = getConnectedWallBoundary(drawing, hit, worldP);
+          onSelectWallBoundary?.(boundary);
+          onSelectEntity(hit);
+        } else {
+          onSelectWallBoundary?.([]);
+          onSelectEntity(null);
+        }
+      } else if (activeTool === 'measure_distance') {
+        if (distancePoints.length === 0) {
+          setDistancePoints([worldP]);
+        } else {
+          const p1 = distancePoints[0];
+          const dist = distanceBetween(p1, worldP);
+          setLastMeasurement(`Linear Distance: ${dist.toFixed(3)} ${currentUnit}`);
+          setDistancePoints([]);
+        }
+      } else if (activeTool === 'measure_area') {
+        setAreaPoints((prev) => [...prev, worldP]);
+      }
+    }
+  };
+
+  // Mouse Move
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (!canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const canvasHeight = canvasRef.current.height;
+
+    if (isPanning) {
+      setOffset({
+        x: mouseX - panStart.x,
+        y: canvasHeight - mouseY - panStart.y,
+      });
+      return;
+    }
+
+    const worldP = screenToWorld(mouseX, mouseY, canvasHeight);
+    setCursorPos(worldP);
+
+    if (isBoxSelecting) {
+      setBoxCurrent(worldP);
+      return;
+    }
+
+    const snap = findSnapPoint(worldP);
+    setSnapPoint(snap);
+
+    if (activeTool === 'select') {
+      const hit = getEntityAt(worldP);
+      setHoverEntity(hit);
+    } else {
+      setHoverEntity(null);
+    }
+  };
+
+  // Mouse Up
+  const handleMouseUp = () => {
+    setIsPanning(false);
+
+    if (isBoxSelecting && boxStart && boxCurrent && drawing) {
+      const bMinX = Math.min(boxStart.x, boxCurrent.x);
+      const bMaxX = Math.max(boxStart.x, boxCurrent.x);
+      const bMinY = Math.min(boxStart.y, boxCurrent.y);
+      const bMaxY = Math.max(boxStart.y, boxCurrent.y);
+
+      // Drag right = Window selection, Drag left = Crossing selection
+      const crossing = boxCurrent.x < boxStart.x;
+
+      const selectedInBox: CadEntity[] = [];
+      drawing.entities.forEach((ent) => {
+        if (isEntityInSelectionBox(ent, bMinX, bMinY, bMaxX, bMaxY, crossing)) {
+          selectedInBox.push(ent);
+        }
+      });
+
+      if (selectedInBox.length === 1) {
+        onSelectEntity(selectedInBox[0]);
+      } else if (selectedInBox.length > 1) {
+        onSelectEntity(selectedInBox[0]);
+        if (onSelectMultipleEntities) onSelectMultipleEntities(selectedInBox);
+      }
+
+      setIsBoxSelecting(false);
+      setBoxStart(null);
+      setBoxCurrent(null);
+    }
+  };
+
+  const handleDoubleClick = () => {
+    if (activeTool === 'area_takeoff' && takeoffPoints.length >= 3 && drawing) {
+      const unitFactor = getUnitScaleFactor(currentUnit);
+      const hit = getEntityAt(takeoffPoints[0]);
+      onTakeoffReady?.({
+        mode: 'area',
+        activity: activeActivityLayer,
+        highlightGeometry: takeoffPoints,
+        length: 0,
+        area: polygonArea(takeoffPoints) * unitFactor * unitFactor,
+        perimeter: polylineLength(takeoffPoints, true) * unitFactor,
+        estimatedThickness: 0,
+        cadLayer: hit?.layer || 'CAD',
+      });
+      setActiveTool('select');
+      setTakeoffPoints([]);
+      return;
+    }
+
+    if (activeTool === 'measure_area' && areaPoints.length >= 3) {
+      const finalArea = polygonArea(areaPoints);
+      const perim = polylineLength(areaPoints, true);
+      setLastMeasurement(`Polygon Area: ${finalArea.toFixed(3)} ${currentUnit}² · Perimeter: ${perim.toFixed(3)} ${currentUnit}`);
+      setAreaPoints([]);
+    }
+  };
+
+  const cancelTakeoffSelection = () => {
+    setTakeoffPoints([]);
+    setWallTakeoffEntityId(undefined);
+    setWallThicknessEstimate(0);
+    setActiveTool('select');
+    setPendingTakeoffMode(null);
+  };
+
+  const beginTakeoff = (mode: 'wall_takeoff' | 'area_takeoff', activity: ConstructionActivityType) => {
+    setActiveActivityLayer(activity);
+    setActiveTool(mode);
+    setPendingTakeoffMode(null);
+    setDistancePoints([]);
+    setAreaPoints([]);
+    setTakeoffPoints([]);
+    setWallTakeoffEntityId(undefined);
+  };
+
+  useEffect(() => {
+    if (!['wall_takeoff', 'area_takeoff'].includes(activeTool) || takeoffPoints.length === 0) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancelTakeoffSelection();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeTool, takeoffPoints.length]);
+
+  // File Upload
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.name.toLowerCase().endsWith('.dwg')) {
+      onOpenDwgGuide();
+      e.target.value = '';
+      return;
+    }
+
+    if (file.name.toLowerCase().endsWith('.dxf')) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        try {
+          const content = event.target?.result as string;
+          import('../../utils/cadParser').then(({ parseDxfString }) => {
+            const parsed = parseDxfString(content, file.name, currentUnit);
+            onUpdateDrawing(parsed);
+            // Immediately center newly uploaded drawing in viewport
+            setTimeout(() => {
+              handleFitExtents();
+            }, 50);
+          });
+        } catch (err: any) {
+          alert(`Error reading DXF: ${err.message || 'Invalid format'}`);
+        }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="flex-1 flex flex-col h-full bg-neutral-950 overflow-hidden select-none">
+      {/* Top CAD Reading & Viewport Toolbar */}
+      <div className="h-11 px-3 bg-neutral-900 border-b border-neutral-800 flex items-center justify-between gap-2 z-10 text-xs min-w-0 overflow-hidden">
+        {/* Left Interactive CAD Tools */}
+        <div className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden">
+          <div className="flex w-max items-center gap-1">
+          <button
+            onClick={() => {
+              setActiveTool('select');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              onSelectWallBoundary?.([]);
+            }}
+            title="Entity Inspection & Box Selection"
+            className={`p-1.5 rounded-md transition-colors ${
+              activeTool === 'select'
+                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <MousePointer className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTool('wall_select');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              setTakeoffPoints([]);
+              onSelectWallBoundary?.([]);
+            }}
+            title="Select a complete wall boundary from connected entities"
+            className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] transition-colors ${activeTool === 'wall_select' ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300' : 'border-transparent text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200'}`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Wall Boundary
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTool('wall_select');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              setTakeoffPoints([]);
+              onSelectEntity(null);
+            }}
+            title="Select a complete wall made from connected entities"
+            className={`px-2 py-1.5 rounded-md border text-[11px] transition-colors ${activeTool === 'wall_select' ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'border-transparent text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200'}`}
+          >
+            Wall Boundary
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('pan');
+              setDistancePoints([]);
+              setAreaPoints([]);
+            }}
+            title="Pan CAD Viewport"
+            className={`p-1.5 rounded-md transition-colors ${
+              activeTool === 'pan'
+                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Hand className="w-4 h-4" />
+          </button>
+
+          <div className="h-4 w-px bg-neutral-800 mx-1" />
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_distance');
+              setDistancePoints([]);
+              setAreaPoints([]);
+            }}
+            title="Linear Distance Measurement Tool"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_distance'
+                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Ruler className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Ruler</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_area');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              setTakeoffPoints([]);
+            }}
+            title="Polygon Area Measurement Tool"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_area'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Square className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Area</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setPendingTakeoffMode('wall_takeoff');
+              setActiveTool('select');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              setTakeoffPoints([]);
+              setWallTakeoffEntityId(undefined);
+            }}
+            title="Select wall start and end points for a finishing takeoff"
+            className={`p-1.5 rounded-md transition-colors text-[11px] ${activeTool === 'wall_takeoff' || pendingTakeoffMode === 'wall_takeoff' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'}`}
+          >
+            Wall Takeoff
+          </button>
+
+          <button
+            onClick={() => {
+              setPendingTakeoffMode('area_takeoff');
+              setActiveTool('select');
+              setDistancePoints([]);
+              setAreaPoints([]);
+              setTakeoffPoints([]);
+              setWallTakeoffEntityId(undefined);
+            }}
+            title="Select area vertices and return to the first point to finish the takeoff"
+            className={`p-1.5 rounded-md transition-colors text-[11px] ${activeTool === 'area_takeoff' || pendingTakeoffMode === 'area_takeoff' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'}`}
+          >
+            Area Takeoff
+          </button>
+
+          <div className="h-4 w-px bg-neutral-800 mx-1" />
+
+          {/* Focus Building, Center & Fit Controls */}
+          <button
+            onClick={() => handleFitExtents('building')}
+            title="Focus & Fit Building Model to Screen"
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-cyan-300 bg-cyan-950/70 hover:bg-cyan-900 border border-cyan-500/40 rounded transition-colors shadow-xs cursor-pointer"
+          >
+            <LocateFixed className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Focus Building</span>
+          </button>
+
+          <button
+            onClick={handleCenterDrawing}
+            title="Center Drawing in Current View"
+            className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-neutral-300 hover:text-cyan-300 hover:bg-neutral-800 border border-neutral-700 rounded transition-colors cursor-pointer"
+          >
+            <Crosshair className="w-3.5 h-3.5 text-neutral-400" />
+            <span className="hidden sm:inline">Center</span>
+          </button>
+
+          <button
+            onClick={() => handleFitExtents('all')}
+            title="Fit Entire Drawing Extents (Including Title Blocks & Outliers)"
+            className="p-1.5 text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 rounded-md transition-colors cursor-pointer"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={() => setScale((s) => Math.min(s * 1.3, 50000))}
+            title="Zoom In"
+            className="p-1.5 text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 rounded-md transition-colors cursor-pointer"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={() => setScale((s) => Math.max(s * 0.75, 0.000005))}
+            title="Zoom Out"
+            className="p-1.5 text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 rounded-md transition-colors cursor-pointer"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+
+          <div className="h-4 w-px bg-neutral-800 mx-1" />
+
+          {/* Drawing Reading Controls */}
+          <button
+            onClick={() => setShowDimensions(!showDimensions)}
+            title="Toggle Live Dimension Tags on Drawing"
+            className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+              showDimensions
+                ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                : 'text-neutral-500 border-transparent hover:bg-neutral-800'
+            }`}
+          >
+            DIM
+          </button>
+
+          <button
+            onClick={() => setShowCadText(!showCadText)}
+            title="Toggle CAD drawing annotations"
+            className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+              showCadText
+                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                : 'text-neutral-500 border-transparent hover:bg-neutral-800'
+            }`}
+          >
+            TEXT
+          </button>
+
+          <button
+            onClick={() => setSnapEnabled(!snapEnabled)}
+            title="Toggle Magnetic Snap (Endpoints/Centers)"
+            className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+              snapEnabled
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                : 'text-neutral-500 border-transparent hover:bg-neutral-800'
+            }`}
+          >
+            SNAP
+          </button>
+
+          <button
+            onClick={() => setGridEnabled(!gridEnabled)}
+            title="Toggle Grid Lines"
+            className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+              gridEnabled
+                ? 'bg-neutral-800 text-neutral-200 border-neutral-700'
+                : 'text-neutral-500 border-transparent hover:bg-neutral-800'
+            }`}
+          >
+            GRID
+          </button>
+
+          {/* Lineweight Multiplier */}
+          <button
+            onClick={() => setLineWeightMultiplier((w) => (w === 1 ? 1.8 : w === 1.8 ? 2.5 : 1))}
+            title={`Line Stroke Weight: ${lineWeightMultiplier}x`}
+            className="px-2 py-1 text-[11px] font-mono text-neutral-300 bg-neutral-800 hover:bg-neutral-700 rounded border border-neutral-700 cursor-pointer"
+          >
+            {lineWeightMultiplier}X
+          </button>
+
+          {/* Quick Layers & Colors Popover */}
+          {drawing && (
+            <div className="relative">
+              <button
+                onClick={() => setIsLayersDropdownOpen(!isLayersDropdownOpen)}
+                title="View & Edit CAD Layer Colors"
+                className={`flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono rounded border transition-colors cursor-pointer ${
+                  isLayersDropdownOpen
+                    ? 'bg-neutral-800 text-cyan-300 border-neutral-600'
+                    : 'text-neutral-300 bg-neutral-900 border-neutral-700 hover:bg-neutral-800'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="hidden sm:inline">Layers</span>
+                <span className="text-[10px] text-cyan-400 font-mono">({Object.keys(drawing.layers).length})</span>
+              </button>
+
+              {isLayersDropdownOpen && (
+                <div
+                  className="absolute top-9 left-0 z-50 w-72 max-h-80 overflow-y-auto bg-neutral-900/98 border border-neutral-700 rounded-lg shadow-2xl p-2.5 text-xs backdrop-blur-md animate-in fade-in zoom-in-95 duration-100"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between pb-2 mb-1.5 border-b border-neutral-800 text-[11px]">
+                    <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>CAD Layer Colors</span>
+                    </span>
+                    <button
+                      onClick={() => {
+                        const updated = { ...drawing.layers };
+                        const allVis = Object.values(updated).every((l) => l.visible);
+                        Object.keys(updated).forEach((k) => {
+                          updated[k] = { ...updated[k], visible: !allVis };
+                        });
+                        onUpdateDrawing({ ...drawing, layers: updated });
+                      }}
+                      className="text-cyan-400 hover:text-cyan-300 text-[10px] font-medium"
+                    >
+                      Toggle All
+                    </button>
+                  </div>
+                  <div className="space-y-1 divide-y divide-neutral-800/40">
+                    {Object.values(drawing.layers).map((l) => (
+                      <div key={l.name} className="flex items-center justify-between pt-1 px-1 hover:bg-neutral-800/60 rounded">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateDrawing({
+                                ...drawing,
+                                layers: {
+                                  ...drawing.layers,
+                                  [l.name]: { ...l, visible: !l.visible },
+                                },
+                              });
+                            }}
+                            className="text-neutral-400 hover:text-white shrink-0"
+                            title={l.visible ? 'Hide' : 'Show'}
+                          >
+                            {l.visible ? (
+                              <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                            ) : (
+                              <EyeOff className="w-3.5 h-3.5 text-neutral-600" />
+                            )}
+                          </button>
+                          <input
+                            type="color"
+                            value={l.color?.startsWith('#') && l.color.length === 7 ? l.color : '#94A3B8'}
+                            onChange={(e) => {
+                              onUpdateDrawing({
+                                ...drawing,
+                                layers: {
+                                  ...drawing.layers,
+                                  [l.name]: { ...l, color: e.target.value },
+                                },
+                              });
+                            }}
+                            title={`Change color for layer ${l.name}`}
+                            className="w-4 h-4 rounded-xs border border-white/20 p-0 bg-transparent cursor-pointer shrink-0"
+                          />
+                          <span
+                            className={`truncate font-mono text-[11px] ${
+                              l.visible ? 'text-neutral-200' : 'text-neutral-600 line-through'
+                            }`}
+                            title={l.name}
+                          >
+                            {l.name}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-neutral-500 font-mono ml-2 shrink-0">
+                          {l.entityCount}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Theme Switcher: Dark, Blueprint, Paper */}
+          <div className="flex items-center bg-neutral-950 rounded p-0.5 border border-neutral-800 ml-1">
+            <button
+              onClick={() => setTheme('dark')}
+              title="AutoCAD Classic Dark Theme"
+              className={`p-1 rounded text-[10px] font-medium transition-colors ${
+                theme === 'dark' ? 'bg-neutral-800 text-cyan-300' : 'text-neutral-500 hover:text-neutral-300'
+              }`}
+            >
+              Dark
+            </button>
+            <button
+              onClick={() => setTheme('blueprint')}
+              title="Architectural Blueprint Theme"
+              className={`p-1 rounded text-[10px] font-medium transition-colors ${
+                theme === 'blueprint' ? 'bg-neutral-800 text-sky-300' : 'text-neutral-500 hover:text-neutral-300'
+              }`}
+            >
+              Blueprint
+            </button>
+            <button
+              onClick={() => setTheme('paper')}
+              title="High-Contrast Paper White (Site Tablet Reading)"
+              className={`p-1 rounded text-[10px] font-medium transition-colors ${
+                theme === 'paper' ? 'bg-white text-slate-900 font-bold' : 'text-neutral-500 hover:text-neutral-300'
+              }`}
+            >
+              Paper
+            </button>
+          </div>
+          </div>
+        </div>
+
+        {/* Right Tools: Smart Takeoff Scan, Unit, Upload, Help */}
+        <div className="flex shrink-0 items-center gap-2">
+          {takeoffPoints.length > 0 && (activeTool === 'wall_takeoff' || activeTool === 'area_takeoff') && (
+            <button
+              type="button"
+              onClick={cancelTakeoffSelection}
+              title="Cancel takeoff selection (Esc)"
+              className="flex shrink-0 items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+              Cancel
+            </button>
+          )}
+
+          {/* Smart Auto-Takeoff Scan button */}
+          {onOpenSmartScan && (
+            <button
+              onClick={onOpenSmartScan}
+              title="Intelligent Drawing Scanner: Auto-detect walls, columns, slabs, and openings"
+              className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-amber-950 bg-amber-400 hover:bg-amber-300 rounded transition-colors shadow-xs"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-950" />
+              <span className="hidden 2xl:inline">Smart Takeoff Scan</span>
+            </button>
+          )}
+
+          {/* Unit Selector */}
+          <div className="flex items-center gap-1.5 bg-neutral-950 px-2 py-1 rounded border border-neutral-800">
+            <span className="text-[11px] text-neutral-400 font-medium">Unit:</span>
+            <select
+              value={currentUnit}
+              onChange={(e) => {
+                const u = e.target.value as DrawingUnit;
+                setCurrentUnit(u);
+                if (drawing) {
+                  import('../../utils/cadParser').then(({ getUnitScaleFactor }) => {
+                    onUpdateDrawing({
+                      ...drawing,
+                      units: u,
+                      unitScaleFactor: getUnitScaleFactor(u),
+                    });
+                  });
+                }
+              }}
+              className="bg-transparent text-neutral-200 font-mono text-xs focus:outline-hidden cursor-pointer"
+            >
+              <option value="m">m</option>
+              <option value="mm">mm</option>
+              <option value="cm">cm</option>
+              <option value="in">in</option>
+              <option value="ft">ft</option>
+            </select>
+          </div>
+
+          {/* Upload Button */}
+          <label className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-neutral-950 bg-cyan-400 hover:bg-cyan-300 rounded cursor-pointer transition-colors">
+            <Upload className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Upload DXF</span>
+            <input
+              type="file"
+              accept=".dxf,.dwg"
+              onChange={handleFileUpload}
+              className="hidden"
+            />
+          </label>
+
+          {/* DWG Workflow Guidance */}
+          <button
+            onClick={onOpenDwgGuide}
+            title="DWG conversion guidance"
+            className="p-1.5 text-neutral-400 hover:text-amber-400 hover:bg-neutral-800 rounded transition-colors"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Viewport Workspace */}
+      <div
+        ref={containerRef}
+        className="flex-1 relative cursor-crosshair overflow-hidden"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onWheel={handleWheel}
+        onDoubleClick={handleDoubleClick}
+      >
+        <canvas ref={canvasRef} className="absolute inset-0 block w-full h-full" />
+
+        {pendingTakeoffMode && (
+          <div
+            className="absolute left-3 top-3 z-30 w-64 rounded-md border border-neutral-700 bg-neutral-900/98 p-3 shadow-xl"
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <div>
+                <h3 className="text-xs font-semibold text-neutral-100">Choose activity</h3>
+                <p className="mt-0.5 text-[10px] text-neutral-500">Then select geometry on the drawing</p>
+              </div>
+              <button type="button" title="Cancel takeoff" onClick={cancelTakeoffSelection} className="rounded p-1 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="max-h-64 space-y-1 overflow-y-auto">
+              {FINISHING_ACTIVITY_SEQUENCE
+                .filter(({ value }) => (pendingTakeoffMode === 'wall_takeoff' ? wallTakeoffActivities : areaTakeoffActivities).includes(value))
+                .map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => beginTakeoff(pendingTakeoffMode, item.value)}
+                    className="block w-full rounded px-2.5 py-2 text-left text-xs text-neutral-300 transition-colors hover:bg-cyan-500/15 hover:text-cyan-200"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleLayersPanel}
+          title={isLayersPanelVisible ? 'Hide CAD layers' : 'Show CAD layers'}
+          aria-label={isLayersPanelVisible ? 'Hide CAD layers' : 'Show CAD layers'}
+          className="absolute bottom-10 left-3 z-20 flex h-9 w-9 items-center justify-center rounded border border-neutral-700 bg-neutral-900/95 text-neutral-300 shadow-lg transition-colors hover:border-cyan-500/50 hover:text-cyan-300"
+        >
+          <Layers className="h-4 w-4" />
+        </button>
+
+        <label className="absolute bottom-10 left-14 z-20 flex h-9 items-center gap-1.5 rounded border border-neutral-700 bg-neutral-900/95 px-2 text-[10px] text-neutral-400 shadow-lg">
+          <span className="whitespace-nowrap">Activity layer</span>
+          <select
+            aria-label="CAD activity layer"
+            value={activeActivityLayer}
+            onChange={(event) => setActiveActivityLayer(event.target.value as ConstructionActivityType)}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+            className="max-w-40 bg-transparent text-[11px] text-neutral-100 outline-none"
+          >
+            {FINISHING_ACTIVITY_SEQUENCE.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+            <option value="Internal Plaster">Internal Plaster (Legacy)</option>
+            <option value="Flooring">Flooring / Screed (Legacy)</option>
+            <option value="Concrete">Concrete</option>
+            <option value="Slab Concrete">Slab Concrete</option>
+            <option value="Shuttering">Shuttering</option>
+          </select>
+        </label>
+
+        {/* Floating HUD Tooltip for Hovered CAD Entity */}
+        {hoverEntity && !selectedEntity && (
+          <div className="absolute top-3 left-3 bg-neutral-900/90 border border-neutral-700 backdrop-blur-md px-3 py-2 rounded shadow-lg text-xs font-mono pointer-events-none z-10 space-y-0.5">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-amber-400">{hoverEntity.type}</span>
+              <span className="text-neutral-500">·</span>
+              <span className="text-neutral-300">{hoverEntity.layer}</span>
+            </div>
+            {hoverEntity.length !== undefined && hoverEntity.length > 0 && (
+              <div className="text-neutral-400 text-[11px]">
+                Length: <span className="text-cyan-300">{hoverEntity.length.toFixed(2)} {currentUnit}</span>
+              </div>
+            )}
+            {hoverEntity.area !== undefined && hoverEntity.area > 0 && (
+              <div className="text-neutral-400 text-[11px]">
+                Area: <span className="text-emerald-300">{hoverEntity.area.toFixed(2)} {currentUnit}²</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Selected Entity Float Banner */}
+        {selectedEntity && (
+          <div className="absolute top-3 left-3 bg-neutral-900/95 border border-cyan-500/50 backdrop-blur-md px-3.5 py-2.5 rounded-lg shadow-xl text-xs flex items-center gap-3 z-10">
+            <div>
+              <span className="text-[10px] uppercase font-semibold text-cyan-400 block tracking-wider">
+                Selected CAD Entity
+              </span>
+              <div className="flex items-center gap-2 mt-0.5 text-neutral-200">
+                <span className="font-mono font-semibold">{selectedEntity.type}</span>
+                <span className="text-neutral-500">·</span>
+                <span className="font-mono text-neutral-400">{selectedEntity.layer}</span>
+                {selectedEntity.length !== undefined && selectedEntity.length > 0 && (
+                  <>
+                    <span className="text-neutral-500">·</span>
+                    <span className="font-mono text-cyan-300">
+                      {selectedEntity.length.toFixed(2)} {currentUnit}
+                    </span>
+                  </>
+                )}
+                {selectedEntity.area !== undefined && selectedEntity.area > 0 && (
+                  <>
+                    <span className="text-neutral-500">·</span>
+                    <span className="font-mono text-cyan-300">
+                      {selectedEntity.area.toFixed(2)} {currentUnit}²
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {onOpenClassifyModal && (
+              <button
+                onClick={onOpenClassifyModal}
+                className="px-3 py-1.5 bg-cyan-400 hover:bg-cyan-300 text-neutral-950 font-semibold rounded text-xs transition-colors whitespace-nowrap"
+              >
+                Classify Element
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Floating Quick Action: Focus Building & Center Drawing Buttons */}
+        {drawing && (
+          <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
+            <button
+              onClick={() => handleFitExtents('building')}
+              title="Focus and frame building floor plan"
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-neutral-900/90 hover:bg-neutral-800 text-cyan-300 border border-cyan-500/40 backdrop-blur-md rounded-md shadow-lg text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <LocateFixed className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Focus Building</span>
+            </button>
+            <button
+              onClick={handleCenterDrawing}
+              title="Center drawing in viewport at current zoom"
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300 border border-neutral-700 backdrop-blur-md rounded-md shadow-lg text-xs font-medium transition-colors cursor-pointer"
+            >
+              <Crosshair className="w-3.5 h-3.5 text-neutral-400" />
+              <span>Center</span>
+            </button>
+            <button
+              onClick={() => handleFitExtents('all')}
+              title="Fit entire drawing extents (including title blocks)"
+              className="p-1.5 bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300 border border-neutral-700 backdrop-blur-md rounded-md shadow-lg transition-colors cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Measurement Live Readout Toast */}
+        {lastMeasurement && (
+          <div className="absolute bottom-10 left-3 bg-neutral-900/90 border border-sky-500/40 px-3 py-1.5 rounded text-xs font-mono text-sky-300 shadow-lg z-10">
+            {lastMeasurement}
+          </div>
+        )}
+      </div>
+
+      {/* CAD Status Bar */}
+      <div className="h-7 px-3 bg-neutral-950 border-t border-neutral-800 flex items-center justify-between text-[11px] font-mono text-neutral-400 z-10">
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-1.5">
+            <span className="text-neutral-500">X:</span>
+            <span className="text-neutral-200 tabular-nums">{cursorPos.x.toFixed(3)}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-neutral-500">Y:</span>
+            <span className="text-neutral-200 tabular-nums">{cursorPos.y.toFixed(3)}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-neutral-500">ZOOM:</span>
+            <span className="text-neutral-200 tabular-nums">
+              {scale < 0.01 ? scale.toFixed(5) : scale < 1 ? scale.toFixed(3) : scale.toFixed(1)} px/{currentUnit}
+            </span>
+          </div>
+          {drawing && (() => {
+            const eff = getEffectiveModelBounds(drawing);
+            const factor = drawing.unitScaleFactor || 1;
+            const wM = (eff.width * factor).toFixed(1);
+            const hM = (eff.height * factor).toFixed(1);
+            return (
+              <div className="hidden lg:flex items-center gap-1.5 text-neutral-400">
+                <span className="text-neutral-500">Building Model:</span>
+                <span className="text-cyan-300 font-semibold">{wM}m × {hM}m</span>
+              </div>
+            );
+          })()}
+          <div className="hidden xl:flex items-center gap-1 text-neutral-500">
+            <span>Box Selection: Drag Right (Window) · Drag Left (Crossing)</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 text-neutral-500">
+          {drawing ? (
+            <span>
+              {drawing.fileName} ({drawing.entities.length} entities)
+            </span>
+          ) : (
+            <span>No drawing</span>
+          )}
+          <span>·</span>
+          <span>Theme: {theme}</span>
+        </div>
+      </div>
+    </div>
+  );
+};

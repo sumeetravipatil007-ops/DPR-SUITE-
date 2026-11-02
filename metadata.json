@@ -1,0 +1,6 @@
+{
+  "name": "DPR Construction CAD Suite",
+  "description": "CAD-based automated daily progress reporting software and construction quantity measurement engine for civil and site engineers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
