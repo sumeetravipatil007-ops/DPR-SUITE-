@@ -7,6 +7,8 @@ import {
 } from '../../types/cad';
 import { CadTakeoffDraft, ConstructionActivityType, ConstructionElement, DPRRecord, FINISHING_ACTIVITY_SEQUENCE } from '../../types/project';
 import {
+  angleBetween,
+  arcLength,
   closestPointOnSegment,
   distanceBetween,
   isEntityInSelectionBox,
@@ -17,11 +19,11 @@ import {
   polylineLength,
   queryPoint,
   queryViewport,
+  segmentIntersection,
 } from '../../utils/cadGeometry';
 import { getEffectiveModelBounds, getUnitScaleFactor } from '../../utils/cadParser';
 import { convertDwgToDxf } from '../../utils/api';
 import {
-
   Maximize2,
   ZoomIn,
   ZoomOut,
@@ -51,6 +53,11 @@ import {
   ExternalLink,
   ChevronRight,
   Filter,
+  Circle,
+  MapPin,
+  Calculator,
+  CornerDownRight,
+  Activity,
 } from 'lucide-react';
 
 export type CadTheme = 'dark' | 'blueprint' | 'paper';
@@ -84,7 +91,28 @@ interface CadViewportProps {
   onMountViewportApi?: (api: CadViewportApi) => void;
 }
 
-type CadTool = 'select' | 'wall_select' | 'pan' | 'measure_distance' | 'measure_area' | 'wall_takeoff' | 'area_takeoff';
+export type CadTool =
+  | 'select'
+  | 'wall_select'
+  | 'pan'
+  | 'measure_distance'
+  | 'measure_continuous'
+  | 'measure_area'
+  | 'measure_radius'
+  | 'measure_angle'
+  | 'measure_arc'
+  | 'measure_coordinate'
+  | 'wall_takeoff'
+  | 'area_takeoff';
+
+export type SnapType = 'endpoint' | 'midpoint' | 'center' | 'intersection' | 'nearest';
+
+export interface SnapResult {
+  point: CadPoint;
+  type: SnapType;
+  label?: string;
+  distance?: number;
+}
 
 const wallTakeoffActivities: ConstructionActivityType[] = [
   'Brickwork', 'Internal Wall Plaster', 'Wall Care Putty', 'Painting', 'Door and Window Fixing', 'External Plaster',
@@ -602,9 +630,20 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   const [hoverEntity, setHoverEntity] = useState<CadEntity | null>(null);
   const [wallSelectionMessage, setWallSelectionMessage] = useState<string | null>(null);
   const [cursorPos, setCursorPos] = useState<CadPoint>({ x: 0, y: 0 });
-  const [snapPoint, setSnapPoint] = useState<CadPoint | null>(null);
+  const [snapResult, setSnapResult] = useState<SnapResult | null>(null);
+  const snapPoint = snapResult?.point || null;
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [gridEnabled, setGridEnabled] = useState<boolean>(true);
+
+  // Additional Phase 4 Measuring State
+  const [continuousPoints, setContinuousPoints] = useState<CadPoint[]>([]);
+  const [anglePoints, setAnglePoints] = useState<CadPoint[]>([]);
+  const [activeCircleOrArc, setActiveCircleOrArc] = useState<CadEntity | null>(null);
+  const [pickedCoordinates, setPickedCoordinates] = useState<{ point: CadPoint; label: string }[]>([]);
+  const [areaWallHeight, setAreaWallHeight] = useState<number>(3.0);
+  const [activeAreaSummary, setActiveAreaSummary] = useState<{ area: number; perimeter: number } | null>(null);
+  const [showMagnifier, setShowMagnifier] = useState<boolean>(true);
+  const [mouseScreenPos, setMouseScreenPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Layout Space (Model vs Paper Space)
   const [activeLayout, setActiveLayout] = useState<string>('Model');
@@ -892,52 +931,68 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   }, [drawing?.id, handleFitExtents]);
 
 
-  // Snapping logic with Endpoint, Midpoint, Center, and Nearest snapping
+  // Snapping logic with Endpoint, Midpoint, Center, Intersection, and Nearest snapping
   const findSnapPoint = useCallback(
-    (worldP: CadPoint): CadPoint | null => {
+    (worldP: CadPoint): SnapResult | null => {
       if (!drawing || !snapEnabled) return null;
-      const snapThresholdWorld = 12 / scale;
-      let closest: CadPoint | null = null;
+      const snapThresholdWorld = 14 / scale;
+      let closest: SnapResult | null = null;
       let minDistance = snapThresholdWorld;
 
       // Candidate entities from spatial index if available
       const candidates: CadEntity[] = drawing.spatialIndex
-        ? Array.from(queryPoint(drawing.spatialIndex, worldP.x, worldP.y, snapThresholdWorld))
+        ? Array.from(queryPoint(drawing.spatialIndex, worldP.x, worldP.y, snapThresholdWorld * 2))
             .map((idx) => drawing.entities[idx])
             .filter(Boolean)
         : drawing.entities;
 
-      for (const ent of candidates) {
-        if (!drawing.layers[ent.layer]?.visible) continue;
-        if (!isEntityInActiveLayout(ent)) continue;
+      const activeCandidates = candidates.filter(
+        (ent) => drawing.layers[ent.layer]?.visible && isEntityInActiveLayout(ent)
+      );
 
+      const segments: [CadPoint, CadPoint][] = [];
+
+      for (const ent of activeCandidates) {
         // Endpoints & vertices
         if (ent.vertices) {
           for (const v of ent.vertices) {
             const d = distanceBetween(worldP, v);
             if (d < minDistance) {
               minDistance = d;
-              closest = v;
+              closest = { point: v, type: 'endpoint', label: 'Endpoint', distance: d };
             }
           }
           // Midpoints along polyline segments
           const count = ent.vertices.length;
           for (let j = 0; j < (ent.isClosed ? count : count - 1); j++) {
-            const mid = midpoint(ent.vertices[j], ent.vertices[(j + 1) % count]);
+            const p1 = ent.vertices[j];
+            const p2 = ent.vertices[(j + 1) % count];
+            segments.push([p1, p2]);
+            const mid = midpoint(p1, p2);
             const d = distanceBetween(worldP, mid);
             if (d < minDistance) {
               minDistance = d;
-              closest = mid;
+              closest = { point: mid, type: 'midpoint', label: 'Midpoint', distance: d };
             }
           }
         } else if (ent.startPoint && ent.endPoint) {
+          segments.push([ent.startPoint, ent.endPoint]);
           const d1 = distanceBetween(worldP, ent.startPoint);
-          if (d1 < minDistance) { minDistance = d1; closest = ent.startPoint; }
+          if (d1 < minDistance) {
+            minDistance = d1;
+            closest = { point: ent.startPoint, type: 'endpoint', label: 'Endpoint', distance: d1 };
+          }
           const d2 = distanceBetween(worldP, ent.endPoint);
-          if (d2 < minDistance) { minDistance = d2; closest = ent.endPoint; }
+          if (d2 < minDistance) {
+            minDistance = d2;
+            closest = { point: ent.endPoint, type: 'endpoint', label: 'Endpoint', distance: d2 };
+          }
           const mid = midpoint(ent.startPoint, ent.endPoint);
           const dm = distanceBetween(worldP, mid);
-          if (dm < minDistance) { minDistance = dm; closest = mid; }
+          if (dm < minDistance) {
+            minDistance = dm;
+            closest = { point: mid, type: 'midpoint', label: 'Midpoint', distance: dm };
+          }
         }
 
         // Centers for CIRCLE and ARC
@@ -945,13 +1000,41 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           const d = distanceBetween(worldP, ent.center);
           if (d < minDistance) {
             minDistance = d;
-            closest = ent.center;
+            closest = { point: ent.center, type: 'center', label: 'Center', distance: d };
           }
         }
       }
+
+      // Check Intersections between candidate segments
+      if (segments.length >= 2) {
+        for (let i = 0; i < Math.min(segments.length, 30); i++) {
+          for (let j = i + 1; j < Math.min(segments.length, 30); j++) {
+            const inter = segmentIntersection(segments[i][0], segments[i][1], segments[j][0], segments[j][1]);
+            if (inter) {
+              const d = distanceBetween(worldP, inter);
+              if (d < minDistance) {
+                minDistance = d;
+                closest = { point: inter, type: 'intersection', label: 'Intersection', distance: d };
+              }
+            }
+          }
+        }
+      }
+
+      // Nearest point on candidate segments if within nearest threshold
+      if (!closest || closest.type === 'nearest') {
+        const nearestThreshold = 8 / scale;
+        for (const [s1, s2] of segments) {
+          const res = closestPointOnSegment(worldP, s1, s2);
+          if (res.dist < nearestThreshold && (!closest || res.dist < (closest.distance || Infinity))) {
+            closest = { point: res.point, type: 'nearest', label: 'Nearest', distance: res.dist };
+          }
+        }
+      }
+
       return closest;
     },
-    [drawing, snapEnabled, scale]
+    [drawing, snapEnabled, scale, isEntityInActiveLayout]
   );
 
   // Hit-testing single entity (accelerated with spatial index)
@@ -1685,13 +1768,252 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       ctx.restore();
     }
 
-    // Snap Cursor Marker
-    if (snapPoint) {
-      const spScreen = worldToScreen(snapPoint, height);
+    // Continuous Distance Measurement Tool preview
+    if (activeTool === 'measure_continuous' && continuousPoints.length > 0) {
       ctx.save();
+      ctx.strokeStyle = '#a855f7';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+
+      const currWorld = snapPoint || cursorPos;
+      const allPts = [...continuousPoints, currWorld];
+
+      ctx.beginPath();
+      const firstSc = worldToScreen(allPts[0], height);
+      ctx.moveTo(firstSc.x, firstSc.y);
+      for (let i = 1; i < allPts.length; i++) {
+        const sc = worldToScreen(allPts[i], height);
+        ctx.lineTo(sc.x, sc.y);
+      }
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      // Draw vertex dots and segment tags
+      let totalDist = 0;
+      for (let i = 0; i < allPts.length; i++) {
+        const sc = worldToScreen(allPts[i], height);
+        ctx.fillStyle = '#a855f7';
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (i > 0) {
+          const segDist = distanceBetween(allPts[i - 1], allPts[i]);
+          totalDist += segDist;
+          const prevSc = worldToScreen(allPts[i - 1], height);
+          const midScX = (prevSc.x + sc.x) / 2;
+          const midScY = (prevSc.y + sc.y) / 2 - 8;
+
+          ctx.fillStyle = theme === 'paper' ? '#ffffff' : '#0f172a';
+          ctx.fillRect(midScX - 32, midScY - 8, 64, 16);
+          ctx.strokeStyle = '#a855f7';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(midScX - 32, midScY - 8, 64, 16);
+
+          ctx.fillStyle = '#c084fc';
+          ctx.font = '10px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`${segDist.toFixed(2)} ${currentUnit}`, midScX, midScY);
+        }
+      }
+
+      // Total floating HUD near cursor
+      const lastSc = worldToScreen(currWorld, height);
+      ctx.fillStyle = '#581c87';
+      ctx.fillRect(lastSc.x + 12, lastSc.y - 28, 120, 22);
+      ctx.strokeStyle = '#a855f7';
+      ctx.strokeRect(lastSc.x + 12, lastSc.y - 28, 120, 22);
+      ctx.fillStyle = '#f3e8ff';
+      ctx.font = 'bold 11px JetBrains Mono, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`Total: ${totalDist.toFixed(2)} ${currentUnit}`, lastSc.x + 18, lastSc.y - 17);
+
+      ctx.restore();
+    }
+
+    // Angle Measurement Tool preview
+    if (activeTool === 'measure_angle' && anglePoints.length > 0) {
+      ctx.save();
+      const currWorld = snapPoint || cursorPos;
+      const vertexSc = worldToScreen(anglePoints[0], height);
+
       ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 1.8;
-      ctx.strokeRect(spScreen.x - 6, spScreen.y - 6, 12, 12);
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+
+      // Draw vertex circle
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(vertexSc.x, vertexSc.y, 5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (anglePoints.length === 1) {
+        const p1Sc = worldToScreen(currWorld, height);
+        ctx.beginPath();
+        ctx.moveTo(vertexSc.x, vertexSc.y);
+        ctx.lineTo(p1Sc.x, p1Sc.y);
+        ctx.stroke();
+      } else if (anglePoints.length >= 2) {
+        const p1Sc = worldToScreen(anglePoints[1], height);
+        ctx.beginPath();
+        ctx.moveTo(vertexSc.x, vertexSc.y);
+        ctx.lineTo(p1Sc.x, p1Sc.y);
+        ctx.stroke();
+
+        const p2Sc = worldToScreen(currWorld, height);
+        ctx.beginPath();
+        ctx.moveTo(vertexSc.x, vertexSc.y);
+        ctx.lineTo(p2Sc.x, p2Sc.y);
+        ctx.stroke();
+
+        const rad = angleBetween(anglePoints[1], anglePoints[0], currWorld);
+        const deg = (rad * 180) / Math.PI;
+
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
+        ctx.beginPath();
+        ctx.moveTo(vertexSc.x, vertexSc.y);
+        const a1 = Math.atan2(vertexSc.y - p1Sc.y, p1Sc.x - vertexSc.x);
+        const a2 = Math.atan2(vertexSc.y - p2Sc.y, p2Sc.x - vertexSc.x);
+        ctx.arc(vertexSc.x, vertexSc.y, 35, -a1, -a2, a1 > a2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 11px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${deg.toFixed(1)}°`, vertexSc.x + 45, vertexSc.y - 12);
+      }
+      ctx.restore();
+    }
+
+    // Active Circle or Arc Radius/Length Overlay
+    if (activeCircleOrArc && (activeTool === 'measure_radius' || activeTool === 'measure_arc')) {
+      const ent = activeCircleOrArc;
+      if (ent.center && ent.radius !== undefined) {
+        ctx.save();
+        const centerSc = worldToScreen(ent.center, height);
+        ctx.strokeStyle = '#06b6d4';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(centerSc.x - 6, centerSc.y);
+        ctx.lineTo(centerSc.x + 6, centerSc.y);
+        ctx.moveTo(centerSc.x, centerSc.y - 6);
+        ctx.lineTo(centerSc.x, centerSc.y + 6);
+        ctx.stroke();
+
+        const rimAngle = ent.startAngle !== undefined ? ent.startAngle : 0;
+        const rimX = ent.center.x + ent.radius * Math.cos(rimAngle);
+        const rimY = ent.center.y + ent.radius * Math.sin(rimAngle);
+        const rimSc = worldToScreen({ x: rimX, y: rimY }, height);
+
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(centerSc.x, centerSc.y);
+        ctx.lineTo(rimSc.x, rimSc.y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#0891b2';
+        ctx.font = 'bold 11px JetBrains Mono, monospace';
+        ctx.fillText(`R: ${ent.radius.toFixed(3)} ${currentUnit}`, (centerSc.x + rimSc.x) / 2 + 5, (centerSc.y + rimSc.y) / 2 - 5);
+        ctx.restore();
+      }
+    }
+
+    // Picked Coordinate Markers
+    if (pickedCoordinates.length > 0) {
+      ctx.save();
+      pickedCoordinates.forEach((c) => {
+        const sc = worldToScreen(c.point, height);
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, 4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(sc.x, sc.y);
+        ctx.lineTo(sc.x + 15, sc.y - 15);
+        ctx.lineTo(sc.x + 95, sc.y - 15);
+        ctx.stroke();
+
+        ctx.fillStyle = theme === 'paper' ? '#ffffff' : '#0f172a';
+        ctx.fillRect(sc.x + 15, sc.y - 25, 95, 18);
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sc.x + 15, sc.y - 25, 95, 18);
+
+        ctx.fillStyle = '#f87171';
+        ctx.font = '9px JetBrains Mono, monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(c.label, sc.x + 18, sc.y - 16);
+      });
+      ctx.restore();
+    }
+
+    // Enhanced Snap Cursor Marker
+    if (snapResult) {
+      const spScreen = worldToScreen(snapResult.point, height);
+      ctx.save();
+      const sz = 7;
+      if (snapResult.type === 'endpoint') {
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(spScreen.x - sz, spScreen.y - sz, sz * 2, sz * 2);
+      } else if (snapResult.type === 'midpoint') {
+        ctx.strokeStyle = '#06b6d4';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(spScreen.x, spScreen.y - sz - 1);
+        ctx.lineTo(spScreen.x - sz - 1, spScreen.y + sz);
+        ctx.lineTo(spScreen.x + sz + 1, spScreen.y + sz);
+        ctx.closePath();
+        ctx.stroke();
+      } else if (snapResult.type === 'center') {
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(spScreen.x, spScreen.y, sz, 0, Math.PI * 2);
+        ctx.moveTo(spScreen.x - sz - 2, spScreen.y);
+        ctx.lineTo(spScreen.x + sz + 2, spScreen.y);
+        ctx.moveTo(spScreen.x, spScreen.y - sz - 2);
+        ctx.lineTo(spScreen.x, spScreen.y + sz + 2);
+        ctx.stroke();
+      } else if (snapResult.type === 'intersection') {
+        ctx.strokeStyle = '#f43f5e';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(spScreen.x - sz, spScreen.y - sz);
+        ctx.lineTo(spScreen.x + sz, spScreen.y + sz);
+        ctx.moveTo(spScreen.x - sz, spScreen.y + sz);
+        ctx.lineTo(spScreen.x + sz, spScreen.y - sz);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(spScreen.x - sz, spScreen.y - sz);
+        ctx.lineTo(spScreen.x + sz, spScreen.y - sz);
+        ctx.lineTo(spScreen.x - sz, spScreen.y + sz);
+        ctx.lineTo(spScreen.x + sz, spScreen.y + sz);
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = theme === 'paper' ? '#0f172a' : '#1e293bcc';
+      ctx.fillRect(spScreen.x + sz + 4, spScreen.y - 8, 54, 16);
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(spScreen.x + sz + 4, spScreen.y - 8, 54, 16);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '9px JetBrains Mono, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(snapResult.label || 'Snap', spScreen.x + sz + 8, spScreen.y);
       ctx.restore();
     }
 
@@ -1750,6 +2072,75 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
       ctx.restore();
     }
+
+    // Magnifier Virtual Cursor Lens for Precision Snapping
+    if (
+      showMagnifier &&
+      canvasRef.current &&
+      (activeTool.startsWith('measure') || activeTool === 'wall_takeoff' || activeTool === 'area_takeoff') &&
+      mouseScreenPos.x > 0 &&
+      mouseScreenPos.y > 0 &&
+      mouseScreenPos.x < width &&
+      mouseScreenPos.y < height
+    ) {
+      const lensR = 46;
+      const magZoom = 2.4;
+      let lensX = mouseScreenPos.x + 60;
+      let lensY = mouseScreenPos.y - 60;
+      if (lensX + lensR > width - 10) lensX = mouseScreenPos.x - 60;
+      if (lensY - lensR < 10) lensY = mouseScreenPos.y + 60;
+
+      const targetScreen = snapResult ? worldToScreen(snapResult.point, height) : mouseScreenPos;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(lensX, lensY, lensR, 0, Math.PI * 2);
+      ctx.clip();
+
+      const sW = (lensR * 2) / magZoom;
+      const sH = (lensR * 2) / magZoom;
+      const sX = targetScreen.x - sW / 2;
+      const sY = targetScreen.y - sH / 2;
+
+      ctx.fillStyle = theme === 'paper' ? '#ffffff' : '#0b0f19';
+      ctx.fillRect(lensX - lensR, lensY - lensR, lensR * 2, lensR * 2);
+
+      try {
+        ctx.drawImage(canvasRef.current, sX, sY, sW, sH, lensX - lensR, lensY - lensR, lensR * 2, lensR * 2);
+      } catch {
+        // ignore cross-origin if any
+      }
+
+      ctx.strokeStyle = snapResult ? '#38bdf8' : '#cbd5e1';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lensX - 12, lensY);
+      ctx.lineTo(lensX + 12, lensY);
+      ctx.moveTo(lensX, lensY - 12);
+      ctx.lineTo(lensX, lensY + 12);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(lensX, lensY, lensR, 0, Math.PI * 2);
+      ctx.strokeStyle = snapResult ? '#38bdf8' : '#64748b';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      const labelText = snapResult ? `${snapResult.label}` : 'Crosshair';
+      ctx.fillStyle = '#0f172ae6';
+      ctx.fillRect(lensX - 30, lensY + lensR + 3, 60, 15);
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lensX - 30, lensY + lensR + 3, 60, 15);
+      ctx.fillStyle = snapResult ? '#38bdf8' : '#94a3b8';
+      ctx.font = 'bold 9px JetBrains Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(labelText, lensX, lensY + lensR + 11);
+      ctx.restore();
+    }
   }, [
     drawing,
     scale,
@@ -1765,9 +2156,16 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     hoverEntity,
     activeTool,
     distancePoints,
+    continuousPoints,
     areaPoints,
+    anglePoints,
+    activeCircleOrArc,
+    pickedCoordinates,
     cursorPos,
     snapPoint,
+    snapResult,
+    showMagnifier,
+    mouseScreenPos,
     currentUnit,
     theme,
     lineWeightMultiplier,
@@ -1927,8 +2325,70 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           setLastMeasurement(`Linear Distance: ${dist.toFixed(3)} ${currentUnit}`);
           setDistancePoints([]);
         }
+      } else if (activeTool === 'measure_continuous') {
+        setContinuousPoints((prev) => [...prev, worldP]);
+        if (continuousPoints.length >= 1) {
+          const tempPts = [...continuousPoints, worldP];
+          const total = polylineLength(tempPts, false);
+          setLastMeasurement(`Continuous Length: ${total.toFixed(3)} ${currentUnit} (${tempPts.length} points)`);
+        }
       } else if (activeTool === 'measure_area') {
-        setAreaPoints((prev) => [...prev, worldP]);
+        if (areaPoints.length >= 3 && distanceBetween(areaPoints[0], worldP) <= 12 / scale) {
+          const finalArea = polygonArea(areaPoints);
+          const perim = polylineLength(areaPoints, true);
+          setActiveAreaSummary({ area: finalArea, perimeter: perim });
+          setLastMeasurement(`Area: ${finalArea.toFixed(3)} ${currentUnit}² · Perimeter: ${perim.toFixed(3)} ${currentUnit}`);
+          setAreaPoints([]);
+        } else {
+          setAreaPoints((prev) => [...prev, worldP]);
+        }
+      } else if (activeTool === 'measure_radius') {
+        const hit = getEntityAt(worldP, (e) => e.type === 'CIRCLE' || e.type === 'ARC');
+        if (hit && hit.radius !== undefined) {
+          setActiveCircleOrArc(hit);
+          const r = hit.radius;
+          const dia = r * 2;
+          const circ = 2 * Math.PI * r;
+          setLastMeasurement(`Circle/Arc: Radius = ${r.toFixed(3)} ${currentUnit} · Diameter = ${dia.toFixed(3)} ${currentUnit} · Circumference = ${circ.toFixed(3)} ${currentUnit}`);
+        } else {
+          setLastMeasurement('Select a CIRCLE or ARC entity to inspect radius');
+        }
+      } else if (activeTool === 'measure_arc') {
+        const hit = getEntityAt(worldP, (e) => e.type === 'ARC');
+        if (hit && hit.radius !== undefined) {
+          setActiveCircleOrArc(hit);
+          const r = hit.radius;
+          const sA = hit.startAngle || 0;
+          const eA = hit.endAngle || 0;
+          const aLen = arcLength(r, sA, eA);
+          let deg = ((eA - sA) * 180) / Math.PI;
+          if (deg < 0) deg += 360;
+          const chord = 2 * r * Math.sin((deg * Math.PI) / 360);
+          setLastMeasurement(`Arc: Length = ${aLen.toFixed(3)} ${currentUnit} · Radius = ${r.toFixed(3)} ${currentUnit} · Angle = ${deg.toFixed(1)}° · Chord = ${chord.toFixed(3)} ${currentUnit}`);
+        } else {
+          setLastMeasurement('Select an ARC entity to inspect arc length and central angle');
+        }
+      } else if (activeTool === 'measure_angle') {
+        if (anglePoints.length === 0) {
+          setAnglePoints([worldP]);
+          setLastMeasurement('Angle Vertex set. Pick first ray point.');
+        } else if (anglePoints.length === 1) {
+          setAnglePoints([anglePoints[0], worldP]);
+          setLastMeasurement('First ray set. Pick second ray point.');
+        } else {
+          const v = anglePoints[0];
+          const p1 = anglePoints[1];
+          const p2 = worldP;
+          const rad = angleBetween(p1, v, p2);
+          const deg = (rad * 180) / Math.PI;
+          setLastMeasurement(`Interior Angle: ${deg.toFixed(2)}° · Complementary: ${(360 - deg).toFixed(2)}°`);
+          setAnglePoints([]);
+        }
+      } else if (activeTool === 'measure_coordinate') {
+        const coordLabel = `X: ${worldP.x.toFixed(4)}, Y: ${worldP.y.toFixed(4)}`;
+        setPickedCoordinates((prev) => [...prev, { point: worldP, label: coordLabel }]);
+        navigator.clipboard.writeText(coordLabel);
+        setLastMeasurement(`Picked Point: ${coordLabel} (Copied to clipboard)`);
       }
     }
   };
@@ -1958,10 +2418,17 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     }
 
     const snap = findSnapPoint(worldP);
-    setSnapPoint(snap);
+    setSnapResult(snap);
+    setMouseScreenPos({ x: mouseX, y: mouseY });
 
     if (activeTool === 'select') {
       const hit = getEntityAt(worldP);
+      setHoverEntity(hit);
+    } else if (activeTool === 'measure_radius') {
+      const hit = getEntityAt(worldP, (e) => e.type === 'CIRCLE' || e.type === 'ARC');
+      setHoverEntity(hit);
+    } else if (activeTool === 'measure_arc') {
+      const hit = getEntityAt(worldP, (e) => e.type === 'ARC');
       setHoverEntity(hit);
     } else {
       setHoverEntity(null);
@@ -2020,11 +2487,20 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       return;
     }
 
+    if (activeTool === 'measure_continuous' && continuousPoints.length >= 2) {
+      const total = polylineLength(continuousPoints, false);
+      setLastMeasurement(`Continuous Length: ${total.toFixed(3)} ${currentUnit} (${continuousPoints.length} vertices)`);
+      setContinuousPoints([]);
+      return;
+    }
+
     if (activeTool === 'measure_area' && areaPoints.length >= 3) {
       const finalArea = polygonArea(areaPoints);
       const perim = polylineLength(areaPoints, true);
+      setActiveAreaSummary({ area: finalArea, perimeter: perim });
       setLastMeasurement(`Polygon Area: ${finalArea.toFixed(3)} ${currentUnit}² · Perimeter: ${perim.toFixed(3)} ${currentUnit}`);
       setAreaPoints([]);
+      return;
     }
   };
 
@@ -2173,6 +2649,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             onClick={() => {
               setActiveTool('measure_area');
               setDistancePoints([]);
+              setContinuousPoints([]);
               setAreaPoints([]);
               setTakeoffPoints([]);
             }}
@@ -2185,6 +2662,71 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           >
             <Square className="w-4 h-4" />
             <span className="hidden sm:inline text-[11px]">Area</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_continuous');
+              setDistancePoints([]);
+              setContinuousPoints([]);
+              setAreaPoints([]);
+            }}
+            title="Continuous Multi-Point Distance Measurement (Double-click to finish)"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_continuous'
+                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Activity className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Continuous</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_radius');
+              setActiveCircleOrArc(null);
+            }}
+            title="Measure Circle/Arc Radius, Diameter & Arc Length"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_radius' || activeTool === 'measure_arc'
+                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Circle className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Radius/Arc</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_angle');
+              setAnglePoints([]);
+            }}
+            title="Measure Angle Between 3 Points"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_angle'
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Compass className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Angle</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTool('measure_coordinate');
+            }}
+            title="Pick Point Coordinate (X, Y)"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              activeTool === 'measure_coordinate'
+                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <MapPin className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Coord</span>
           </button>
 
           <button
@@ -2324,7 +2866,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
           <button
             onClick={() => setSnapEnabled(!snapEnabled)}
-            title="Toggle Magnetic Snap (Endpoints/Centers)"
+            title="Toggle Magnetic Snap (Endpoints, Midpoints, Centers, Intersections)"
             className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
               snapEnabled
                 ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
@@ -2332,6 +2874,18 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             }`}
           >
             SNAP
+          </button>
+
+          <button
+            onClick={() => setShowMagnifier(!showMagnifier)}
+            title="Toggle Virtual Cursor Precision Magnifier Lens"
+            className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
+              showMagnifier
+                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                : 'text-neutral-500 border-transparent hover:bg-neutral-800'
+            }`}
+          >
+            MAG
           </button>
 
           <button
@@ -2740,6 +3294,100 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
+          </div>
+        )}
+
+        {/* Continuous Length Measurement Active Banner */}
+        {activeTool === 'measure_continuous' && continuousPoints.length > 0 && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-neutral-900/95 border border-purple-500/50 rounded-lg shadow-xl px-3 py-2 flex items-center gap-3 backdrop-blur-md text-xs">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-purple-400" />
+              <span className="text-neutral-200">
+                <span className="font-semibold text-purple-300">{continuousPoints.length}</span> points placed
+              </span>
+            </div>
+            <button
+              onClick={() => {
+                if (continuousPoints.length >= 2) {
+                  const total = polylineLength(continuousPoints, false);
+                  setLastMeasurement(`Continuous Length: ${total.toFixed(3)} ${currentUnit} (${continuousPoints.length} vertices)`);
+                }
+                setContinuousPoints([]);
+              }}
+              className="px-2 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded font-medium text-[11px] transition-colors"
+            >
+              Finish
+            </button>
+            <button
+              onClick={() => setContinuousPoints([])}
+              className="p-1 text-neutral-400 hover:text-neutral-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Floating Area Helper: Perimeter x Height */}
+        {activeAreaSummary && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-neutral-900/98 border border-emerald-500/50 rounded-xl shadow-2xl p-3.5 backdrop-blur-md text-xs w-80 animate-in fade-in slide-in-from-top-2">
+            <div className="flex items-center justify-between pb-2 mb-2 border-b border-neutral-800">
+              <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                <Calculator className="w-4 h-4" />
+                <span>Area & Surface Helper</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveAreaSummary(null)}
+                className="p-0.5 text-neutral-400 hover:text-neutral-200"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-2 font-mono text-[11px]">
+              <div className="flex justify-between">
+                <span className="text-neutral-400">Enclosed Area:</span>
+                <span className="text-neutral-100 font-bold tabular-nums">
+                  {activeAreaSummary.area.toFixed(3)} {currentUnit}²
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-400">Perimeter:</span>
+                <span className="text-neutral-100 font-bold tabular-nums">
+                  {activeAreaSummary.perimeter.toFixed(3)} {currentUnit}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between pt-1 border-t border-neutral-800">
+                <span className="text-neutral-400">Height:</span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    value={areaWallHeight}
+                    onChange={(e) => setAreaWallHeight(Math.max(0.1, parseFloat(e.target.value) || 3.0))}
+                    className="w-16 bg-neutral-950 border border-neutral-700 rounded px-1.5 py-0.5 text-right text-emerald-300 font-bold text-xs outline-none"
+                  />
+                  <span className="text-neutral-400">{currentUnit}</span>
+                </div>
+              </div>
+
+              <div className="flex justify-between bg-emerald-950/40 p-2 rounded border border-emerald-800/60 mt-1">
+                <div>
+                  <div className="text-[10px] text-emerald-400 font-sans">Wall Surface (Perimeter × Height)</div>
+                  <div className="text-sm font-bold text-emerald-300 tabular-nums">
+                    {(activeAreaSummary.perimeter * areaWallHeight).toFixed(3)} {currentUnit}²
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[10px] text-emerald-400 font-sans">Volume (Area × Height)</div>
+                  <div className="text-sm font-bold text-emerald-300 tabular-nums">
+                    {(activeAreaSummary.area * areaWallHeight).toFixed(3)} {currentUnit}³
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         )}
 
