@@ -43,9 +43,24 @@ import {
   LocateFixed,
   Crosshair,
   X,
+  Search,
+  FileText,
+  Info,
+  Copy,
+  Download,
+  ExternalLink,
+  ChevronRight,
+  Filter,
 } from 'lucide-react';
 
 export type CadTheme = 'dark' | 'blueprint' | 'paper';
+
+export interface CadViewportApi {
+  zoomToLayer: (layerName: string) => void;
+  zoomToEntity: (entityId: string) => void;
+  isolateLayer: (layerName: string) => void;
+  handleFitExtents: (target?: 'building' | 'all') => void;
+}
 
 interface CadViewportProps {
   drawing: CadDrawingData | null;
@@ -66,6 +81,7 @@ interface CadViewportProps {
   onOpenSmartScan?: () => void;
   onTakeoffReady?: (draft: CadTakeoffDraft) => void;
   onSelectWallBoundary?: (entities: CadEntity[]) => void;
+  onMountViewportApi?: (api: CadViewportApi) => void;
 }
 
 type CadTool = 'select' | 'wall_select' | 'pan' | 'measure_distance' | 'measure_area' | 'wall_takeoff' | 'area_takeoff';
@@ -563,6 +579,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   onOpenSmartScan,
   onTakeoffReady,
   onSelectWallBoundary,
+  onMountViewportApi,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -588,6 +605,18 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   const [snapPoint, setSnapPoint] = useState<CadPoint | null>(null);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [gridEnabled, setGridEnabled] = useState<boolean>(true);
+
+  // Layout Space (Model vs Paper Space)
+  const [activeLayout, setActiveLayout] = useState<string>('Model');
+  const availableLayouts = drawing?.layouts && drawing.layouts.length > 0 ? drawing.layouts : ['Model'];
+
+  // Text Search State
+  const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Rich Entity Properties Modal/Drawer
+  const [isPropertiesOpen, setIsPropertiesOpen] = useState<boolean>(false);
+  const [copiedProperty, setCopiedProperty] = useState<string | null>(null);
 
   // Drawing Reading Modes
   const [theme, setTheme] = useState<CadTheme>('dark');
@@ -684,6 +713,178 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     setOffset({ x: newOffsetX, y: newOffsetY });
   }, [drawing, scale]);
 
+  // Zoom to arbitrary bounding box with padding
+  const zoomToBounds = useCallback(
+    (targetBounds: { minX: number; minY: number; maxX: number; maxY: number }) => {
+      if (!containerRef.current) return;
+      const { width: containerWidth, height: containerHeight } = containerRef.current.getBoundingClientRect();
+      const bWidth = Math.max(0.001, targetBounds.maxX - targetBounds.minX);
+      const bHeight = Math.max(0.001, targetBounds.maxY - targetBounds.minY);
+      const padding = 80;
+      const availW = Math.max(100, containerWidth - padding * 2);
+      const availH = Math.max(100, containerHeight - padding * 2);
+      const newScale = Math.min(availW / bWidth, availH / bHeight);
+      const midX = (targetBounds.minX + targetBounds.maxX) / 2;
+      const midY = (targetBounds.minY + targetBounds.maxY) / 2;
+      const newOffsetX = containerWidth / 2 - midX * newScale;
+      const newOffsetY = containerHeight / 2 - midY * newScale;
+      setScale(Math.max(0.0001, Math.min(newScale, 50000)));
+      setOffset({ x: newOffsetX, y: newOffsetY });
+    },
+    []
+  );
+
+  const zoomToEntity = useCallback(
+    (entityId: string) => {
+      if (!drawing) return;
+      const ent = drawing.entities.find((e) => e.id === entityId);
+      if (!ent) return;
+      onSelectEntity(ent);
+      if (ent.boundingBox) {
+        const bw = ent.boundingBox.maxX - ent.boundingBox.minX;
+        const bh = ent.boundingBox.maxY - ent.boundingBox.minY;
+        const span = Math.hypot(bw, bh);
+        const margin = Math.max(0.5, span * 0.5);
+        zoomToBounds({
+          minX: ent.boundingBox.minX - margin,
+          minY: ent.boundingBox.minY - margin,
+          maxX: ent.boundingBox.maxX + margin,
+          maxY: ent.boundingBox.maxY + margin,
+        });
+      }
+    },
+    [drawing, onSelectEntity, zoomToBounds]
+  );
+
+  const zoomToLayer = useCallback(
+    (layerName: string) => {
+      if (!drawing) return;
+      const ents = drawing.entities.filter((e) => e.layer === layerName);
+      if (ents.length === 0) return;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const e of ents) {
+        if (e.boundingBox) {
+          minX = Math.min(minX, e.boundingBox.minX);
+          minY = Math.min(minY, e.boundingBox.minY);
+          maxX = Math.max(maxX, e.boundingBox.maxX);
+          maxY = Math.max(maxY, e.boundingBox.maxY);
+        }
+      }
+      if (minX !== Infinity) {
+        const margin = Math.max(0.5, Math.hypot(maxX - minX, maxY - minY) * 0.1);
+        zoomToBounds({
+          minX: minX - margin,
+          minY: minY - margin,
+          maxX: maxX + margin,
+          maxY: maxY + margin,
+        });
+      }
+    },
+    [drawing, zoomToBounds]
+  );
+
+  const isolateLayer = useCallback(
+    (layerName: string) => {
+      if (!drawing) return;
+      const currentLayers = drawing.layers;
+      const otherVisibleCount = Object.entries(currentLayers).filter(([k, v]) => k !== layerName && v.visible).length;
+      const isolate = otherVisibleCount > 0;
+      const updatedLayers = { ...currentLayers };
+      for (const [k, v] of Object.entries(currentLayers)) {
+        updatedLayers[k] = { ...v, visible: isolate ? k === layerName : true };
+      }
+      onUpdateDrawing({ ...drawing, layers: updatedLayers });
+    },
+    [drawing, onUpdateDrawing]
+  );
+
+  useEffect(() => {
+    if (onMountViewportApi) {
+      onMountViewportApi({
+        zoomToLayer,
+        zoomToEntity,
+        isolateLayer,
+        handleFitExtents,
+      });
+    }
+  }, [onMountViewportApi, zoomToLayer, zoomToEntity, isolateLayer, handleFitExtents]);
+
+  const isEntityInActiveLayout = useCallback(
+    (ent: CadEntity): boolean => {
+      const isPaper = Boolean(ent.raw && (ent.raw.inPaperSpace || ent.raw.paperSpace === 1));
+      if (activeLayout === 'Model') {
+        return !isPaper;
+      }
+      if (ent.raw?.layout) {
+        return ent.raw.layout.toLowerCase() === activeLayout.toLowerCase();
+      }
+      return isPaper;
+    },
+    [activeLayout]
+  );
+
+  // Text entities and search results
+  const textEntities = React.useMemo(() => {
+    if (!drawing) return [];
+    return drawing.entities.filter((e) => {
+      const txt = e.text || e.raw?.text || '';
+      return txt.trim().length > 0;
+    });
+  }, [drawing]);
+
+  const searchResults = React.useMemo(() => {
+    if (!searchQuery.trim()) return textEntities;
+    const q = searchQuery.toLowerCase();
+    return textEntities.filter((e) => {
+      const t = (e.text || e.raw?.text || '').toLowerCase();
+      const l = (e.layer || '').toLowerCase();
+      const h = (e.handle || '').toLowerCase();
+      return t.includes(q) || l.includes(q) || h.includes(q);
+    });
+  }, [textEntities, searchQuery]);
+
+  const handleExportAllText = useCallback(() => {
+    if (!drawing || textEntities.length === 0) return;
+    const lines = [
+      `=== CAD DRAWING TEXT EXTRACTION ===`,
+      `File: ${drawing.fileName}`,
+      `Total Text Entities: ${textEntities.length}`,
+      `Date: ${new Date().toLocaleString()}`,
+      `----------------------------------------`,
+      `HANDLE\tLAYER\tTYPE\tX\tY\tTEXT`,
+    ];
+    for (const ent of textEntities) {
+      const x = ent.startPoint?.x ?? 0;
+      const y = ent.startPoint?.y ?? 0;
+      const txt = (ent.text || ent.raw?.text || '').replace(/\r?\n/g, ' ');
+      lines.push(`${ent.handle || 'N/A'}\t${ent.layer}\t${ent.type}\t${x.toFixed(3)}\t${y.toFixed(3)}\t${txt}`);
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${drawing.fileName.replace(/\.[^/.]+$/, '')}_extracted_text.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [drawing, textEntities]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setIsSearchOpen((prev) => !prev);
+      }
+      if (e.key === 'Escape') {
+        setIsSearchOpen(false);
+        setIsPropertiesOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
   useEffect(() => {
     if (drawing) {
       handleFitExtents('building');
@@ -708,6 +909,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
       for (const ent of candidates) {
         if (!drawing.layers[ent.layer]?.visible) continue;
+        if (!isEntityInActiveLayout(ent)) continue;
 
         // Endpoints & vertices
         if (ent.vertices) {
@@ -767,6 +969,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       for (let i = candidates.length - 1; i >= 0; i--) {
         const ent = candidates[i];
         if (!drawing.layers[ent.layer]?.visible) continue;
+        if (!isEntityInActiveLayout(ent)) continue;
         if (!isEligible(ent)) continue;
 
         if (ent.type === 'POINT' && ent.startPoint) {
@@ -980,6 +1183,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     visibleEntities.forEach((ent) => {
       const layer = drawing.layers[ent.layer];
       if (layer && !layer.visible) return;
+      if (!isEntityInActiveLayout(ent)) return;
 
       const isSelected = selectedEntity?.id === ent.id || selectedEntities.some((e) => e.id === ent.id);
       const isHovered = hoverEntity?.id === ent.id;
@@ -1518,6 +1722,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       ctx.strokeStyle = theme === 'paper' ? '#94a3b8' : '#38bdf860';
       ctx.lineWidth = 0.8;
       drawing.entities.slice(0, 150).forEach((ent) => {
+        if (!isEntityInActiveLayout(ent)) return;
         if (ent.startPoint && ent.endPoint) {
           const x1 = mapOriginX + (ent.startPoint.x - mapBounds.minX) * mapScale;
           const y1 = mapOriginY + (mapBounds.maxY - ent.startPoint.y) * mapScale;
@@ -2085,6 +2290,39 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           </button>
 
           <button
+            onClick={() => setIsSearchOpen(!isSearchOpen)}
+            title="Search drawing text (Ctrl+F)"
+            className={`p-1.5 rounded-md transition-colors flex items-center gap-1.5 ${
+              isSearchOpen
+                ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            <Search className="w-4 h-4" />
+            <span className="hidden sm:inline text-[11px]">Search</span>
+          </button>
+
+          {/* Layout/Paper Space Toggle */}
+          {availableLayouts.length > 1 && (
+            <div className="flex items-center bg-neutral-950 rounded p-0.5 border border-neutral-800 ml-0.5">
+              {availableLayouts.map((layout) => (
+                <button
+                  key={layout}
+                  onClick={() => setActiveLayout(layout)}
+                  title={`Switch to ${layout}`}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                    activeLayout === layout
+                      ? 'bg-neutral-700 text-cyan-300'
+                      : 'text-neutral-500 hover:text-neutral-300'
+                  }`}
+                >
+                  {layout === 'Model' ? 'Model' : layout.length > 10 ? layout.slice(0, 10) + '…' : layout}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
             onClick={() => setSnapEnabled(!snapEnabled)}
             title="Toggle Magnetic Snap (Endpoints/Centers)"
             className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
@@ -2465,6 +2703,14 @@ export const CadViewport: React.FC<CadViewportProps> = ({
                 Classify Element
               </button>
             )}
+            <button
+              onClick={() => setIsPropertiesOpen(true)}
+              title="View full entity properties"
+              className="px-2.5 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded text-xs transition-colors whitespace-nowrap flex items-center gap-1"
+            >
+              <Info className="w-3 h-3 text-cyan-400" />
+              Properties
+            </button>
           </div>
         )}
 
@@ -2503,6 +2749,170 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             {lastMeasurement}
           </div>
         )}
+
+        {/* ========== TEXT SEARCH PANEL ========== */}
+        {isSearchOpen && drawing && (
+          <div className="absolute top-14 right-3 z-30 w-80 max-h-[70vh] bg-neutral-900/98 border border-neutral-700 rounded-lg shadow-2xl backdrop-blur-md flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-3 py-2.5 border-b border-neutral-800 flex items-center gap-2">
+              <Search className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              <input
+                type="text"
+                autoFocus
+                placeholder="Search drawing text, layers, handles…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="flex-1 bg-transparent text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+              />
+              <span className="text-[10px] text-neutral-500 shrink-0 tabular-nums">{searchResults.length}</span>
+              <button onClick={handleExportAllText} title="Export all text to .txt file" className="p-1 text-neutral-500 hover:text-cyan-300 transition-colors">
+                <Download className="w-3 h-3" />
+              </button>
+              <button onClick={() => setIsSearchOpen(false)} className="p-1 text-neutral-500 hover:text-neutral-200 transition-colors">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto max-h-[55vh]">
+              {searchResults.length === 0 ? (
+                <div className="px-4 py-8 text-center text-neutral-500 text-xs">No text entities found</div>
+              ) : (
+                searchResults.slice(0, 200).map((ent) => {
+                  const txt = (ent.text || ent.raw?.text || '').replace(/\r?\n/g, ' ');
+                  return (
+                    <button
+                      key={ent.id}
+                      onClick={() => {
+                        zoomToEntity(ent.id);
+                        setIsSearchOpen(false);
+                      }}
+                      className="w-full text-left px-3 py-2 border-b border-neutral-800/50 hover:bg-cyan-500/10 transition-colors group"
+                    >
+                      <div className="text-[11px] text-neutral-200 truncate">{txt || '(empty)'}</div>
+                      <div className="flex items-center gap-2 mt-0.5 text-[10px] text-neutral-500">
+                        <span>{ent.type}</span>
+                        <span>·</span>
+                        <span>{ent.layer}</span>
+                        {ent.handle && <><span>·</span><span className="font-mono">{ent.handle}</span></>}
+                        <ChevronRight className="w-3 h-3 ml-auto opacity-0 group-hover:opacity-100 text-cyan-400 transition-opacity" />
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+              {searchResults.length > 200 && (
+                <div className="px-3 py-2 text-center text-[10px] text-neutral-500">
+                  Showing 200 of {searchResults.length} results. Narrow your search.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ========== ENTITY PROPERTIES DRAWER ========== */}
+        {isPropertiesOpen && selectedEntity && (() => {
+          const ent = selectedEntity;
+          const copyToClipboard = (label: string, value: string) => {
+            navigator.clipboard.writeText(value).then(() => {
+              setCopiedProperty(label);
+              setTimeout(() => setCopiedProperty(null), 1200);
+            });
+          };
+          const PropertyRow = ({ label, value, mono = true }: { label: string; value: string | number | undefined | null; mono?: boolean }) => {
+            if (value === undefined || value === null || value === '') return null;
+            const displayValue = typeof value === 'number' ? value.toFixed(4) : String(value);
+            return (
+              <div className="flex items-start justify-between gap-2 px-3 py-1.5 hover:bg-neutral-800/50 group">
+                <span className="text-[10px] text-neutral-500 shrink-0 pt-0.5 uppercase tracking-wide">{label}</span>
+                <div className="flex items-center gap-1 min-w-0">
+                  <span className={`text-[11px] text-neutral-200 text-right truncate ${mono ? 'font-mono' : ''}`} title={displayValue}>
+                    {displayValue}
+                  </span>
+                  <button
+                    onClick={() => copyToClipboard(label, displayValue)}
+                    className="p-0.5 opacity-0 group-hover:opacity-100 text-neutral-500 hover:text-cyan-300 transition-opacity shrink-0"
+                    title={`Copy ${label}`}
+                  >
+                    {copiedProperty === label ? <span className="text-[9px] text-emerald-400">✓</span> : <Copy className="w-2.5 h-2.5" />}
+                  </button>
+                </div>
+              </div>
+            );
+          };
+          const bbox = ent.boundingBox;
+          const allProps: { label: string; value: string | number | undefined | null; mono?: boolean }[] = [
+            { label: 'ID', value: ent.id },
+            { label: 'Handle', value: ent.handle },
+            { label: 'Type', value: ent.type },
+            { label: 'Layer', value: ent.layer },
+            { label: 'Color', value: ent.color },
+            { label: 'Linetype', value: ent.lineTypeName || 'Continuous' },
+            { label: 'Lineweight', value: ent.lineWeight },
+          ];
+          if (ent.startPoint) {
+            allProps.push({ label: 'Start X', value: ent.startPoint.x });
+            allProps.push({ label: 'Start Y', value: ent.startPoint.y });
+          }
+          if (ent.endPoint) {
+            allProps.push({ label: 'End X', value: ent.endPoint.x });
+            allProps.push({ label: 'End Y', value: ent.endPoint.y });
+          }
+          if (ent.center) {
+            allProps.push({ label: 'Center X', value: ent.center.x });
+            allProps.push({ label: 'Center Y', value: ent.center.y });
+          }
+          if (ent.radius !== undefined) allProps.push({ label: 'Radius', value: ent.radius });
+          if (ent.length !== undefined && ent.length > 0) allProps.push({ label: 'Length', value: `${ent.length.toFixed(4)} ${currentUnit}` });
+          if (ent.area !== undefined && ent.area > 0) allProps.push({ label: 'Area', value: `${ent.area.toFixed(4)} ${currentUnit}²` });
+          if (ent.vertices) allProps.push({ label: 'Vertices', value: ent.vertices.length });
+          if (ent.isClosed) allProps.push({ label: 'Closed', value: 'Yes' });
+          if (ent.textHeight) allProps.push({ label: 'Text Height', value: ent.textHeight });
+          if (ent.text) allProps.push({ label: 'Text', value: ent.text, mono: false });
+          if (bbox) {
+            allProps.push({ label: 'BBox Min', value: `(${bbox.minX.toFixed(3)}, ${bbox.minY.toFixed(3)})` });
+            allProps.push({ label: 'BBox Max', value: `(${bbox.maxX.toFixed(3)}, ${bbox.maxY.toFixed(3)})` });
+            allProps.push({ label: 'BBox Size', value: `${(bbox.maxX - bbox.minX).toFixed(3)} × ${(bbox.maxY - bbox.minY).toFixed(3)}` });
+          }
+
+          return (
+            <div className="absolute top-14 left-3 z-30 w-72 max-h-[70vh] bg-neutral-900/98 border border-cyan-500/30 rounded-lg shadow-2xl backdrop-blur-md flex flex-col overflow-hidden animate-in fade-in slide-in-from-left-2 duration-150">
+              <div className="px-3 py-2.5 border-b border-neutral-800 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Info className="w-3.5 h-3.5 text-cyan-400" />
+                  <span className="text-xs font-semibold text-neutral-200">Entity Properties</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => {
+                      const json = JSON.stringify({
+                        id: ent.id, handle: ent.handle, type: ent.type, layer: ent.layer,
+                        color: ent.color, lineTypeName: ent.lineTypeName, lineWeight: ent.lineWeight,
+                        startPoint: ent.startPoint, endPoint: ent.endPoint, center: ent.center,
+                        radius: ent.radius, length: ent.length, area: ent.area,
+                        vertices: ent.vertices?.length, isClosed: ent.isClosed,
+                        text: ent.text, textHeight: ent.textHeight,
+                        boundingBox: ent.boundingBox,
+                      }, null, 2);
+                      navigator.clipboard.writeText(json);
+                      setCopiedProperty('JSON');
+                      setTimeout(() => setCopiedProperty(null), 1200);
+                    }}
+                    title="Copy entity properties as JSON"
+                    className="p-1 text-neutral-500 hover:text-cyan-300 transition-colors text-[10px]"
+                  >
+                    {copiedProperty === 'JSON' ? '✓ Copied' : 'Copy JSON'}
+                  </button>
+                  <button onClick={() => setIsPropertiesOpen(false)} className="p-1 text-neutral-500 hover:text-neutral-200 transition-colors">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-neutral-800/50">
+                {allProps.map((p) => (
+                  <PropertyRow key={p.label} label={p.label} value={p.value} mono={p.mono !== false} />
+                ))}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* CAD Status Bar */}

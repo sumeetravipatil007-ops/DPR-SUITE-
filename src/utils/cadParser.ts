@@ -1019,6 +1019,22 @@ export function parseDxfString(
     }
   }
 
+  // Extract layouts
+  const layoutSet = new Set<string>(['Model']);
+  if (parsed?.tables?.layout?.layouts) {
+    for (const lName of Object.keys(parsed.tables.layout.layouts)) {
+      if (lName) layoutSet.add(lName);
+    }
+  }
+  for (const ent of entities) {
+    if (ent.raw?.layout) {
+      layoutSet.add(ent.raw.layout);
+    } else if (ent.raw?.inPaperSpace || ent.raw?.paperSpace === 1) {
+      layoutSet.add('Layout1');
+    }
+  }
+  const layouts = Array.from(layoutSet);
+
   // Spatial Index for O(1)/O(K) hit-testing and fast viewport culling
   const spatialIndex = buildSpatialIndex(entities, globalBounds);
 
@@ -1036,6 +1052,7 @@ export function parseDxfString(
     spatialIndex,
     linetypes,
     textStyles,
+    layouts,
   };
 }
 

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { CadLayer } from '../../types/cad';
-import { Eye, EyeOff, Layers, Search, Palette, X, Sparkles, Check, RotateCcw } from 'lucide-react';
+import { Eye, EyeOff, Layers, Search, Palette, X, Sparkles, Check, RotateCcw, LocateFixed, Filter } from 'lucide-react';
 import { CAD_PALETTE_SWATCHES, suggestLayerColor } from '../../utils/dxfColors';
 
 interface CadLayersPanelProps {
@@ -11,6 +11,8 @@ interface CadLayersPanelProps {
   onAutoColorizeAllLayers?: () => void;
   selectedLayer?: string;
   onSelectLayer?: (layerName: string) => void;
+  onZoomToLayer?: (layerName: string) => void;
+  onIsolateLayer?: (layerName: string) => void;
 }
 
 export const CadLayersPanel: React.FC<CadLayersPanelProps> = ({
@@ -21,6 +23,8 @@ export const CadLayersPanel: React.FC<CadLayersPanelProps> = ({
   onAutoColorizeAllLayers,
   selectedLayer,
   onSelectLayer,
+  onZoomToLayer,
+  onIsolateLayer,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [activeColorPickerLayer, setActiveColorPickerLayer] = useState<string | null>(null);
@@ -185,11 +189,41 @@ export const CadLayersPanel: React.FC<CadLayersPanelProps> = ({
                   </span>
                 </div>
 
-                {/* Entity Count & Palette Quick Cue */}
+                {/* Entity Count & Layer Actions */}
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span className="text-[10px] font-mono text-neutral-500 tabular-nums">
                     {layer.entityCount}
                   </span>
+
+                  {/* Zoom to layer */}
+                  {onZoomToLayer && layer.entityCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onZoomToLayer(layer.name);
+                      }}
+                      title={`Zoom to all entities on layer "${layer.name}"`}
+                      className="opacity-0 group-hover:opacity-100 p-0.5 text-neutral-400 hover:text-cyan-300 transition-opacity"
+                    >
+                      <LocateFixed className="w-3 h-3" />
+                    </button>
+                  )}
+
+                  {/* Isolate layer */}
+                  {onIsolateLayer && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onIsolateLayer(layer.name);
+                      }}
+                      title={`Isolate layer "${layer.name}" (hide all others)`}
+                      className="opacity-0 group-hover:opacity-100 p-0.5 text-neutral-400 hover:text-amber-400 transition-opacity"
+                    >
+                      <Filter className="w-3 h-3" />
+                    </button>
+                  )}
 
                   {/* Hover Quick Color Picker Trigger */}
                   <button

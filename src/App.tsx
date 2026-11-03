@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   CadDrawingData,
   CadEntity,
@@ -27,7 +27,7 @@ import { calculateElementQuantity } from './utils/quantityCalculator';
 
 import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
-import { CadViewport } from './components/cad/CadViewport';
+import { CadViewport, CadViewportApi } from './components/cad/CadViewport';
 import { CadTakeoffModal } from './components/cad/CadTakeoffModal';
 import { CadLayersPanel } from './components/cad/CadLayersPanel';
 import { PropertiesSidebar } from './components/panels/PropertiesSidebar';
@@ -64,6 +64,7 @@ export default function App() {
   const [selectedEntity, setSelectedEntity] = useState<CadEntity | null>(null);
   const [selectedWallBoundary, setSelectedWallBoundary] = useState<CadEntity[]>([]);
   const [selectedLayer, setSelectedLayer] = useState<string | undefined>(undefined);
+  const viewportApiRef = useRef<CadViewportApi | null>(null);
 
   // Modals State
   const [isClassifyModalOpen, setIsClassifyModalOpen] = useState(false);
@@ -631,6 +632,8 @@ export default function App() {
                     onAutoColorizeAllLayers={handleAutoColorizeAllLayers}
                     selectedLayer={selectedLayer}
                     onSelectLayer={setSelectedLayer}
+                    onZoomToLayer={(layerName: string) => viewportApiRef.current?.zoomToLayer(layerName)}
+                    onIsolateLayer={(layerName: string) => viewportApiRef.current?.isolateLayer(layerName)}
                   />
                 )}
 
@@ -655,6 +658,7 @@ export default function App() {
                   onLoadSample={handleLoadSample}
                   onOpenSmartScan={() => setIsSmartScanModalOpen(true)}
                   onTakeoffReady={setCadTakeoffDraft}
+                  onMountViewportApi={useCallback((api: CadViewportApi) => { viewportApiRef.current = api; }, [])}
                 />
 
                 {/* Right Takeoff & Properties Sidebar */}
