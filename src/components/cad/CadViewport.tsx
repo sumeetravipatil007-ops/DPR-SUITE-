@@ -7,12 +7,16 @@ import {
 } from '../../types/cad';
 import { CadTakeoffDraft, ConstructionActivityType, ConstructionElement, DPRRecord, FINISHING_ACTIVITY_SEQUENCE } from '../../types/project';
 import {
+  closestPointOnSegment,
   distanceBetween,
   isEntityInSelectionBox,
+  midpoint,
   pointToSegmentDistance,
   polygonArea,
   polygonCentroid,
   polylineLength,
+  queryPoint,
+  queryViewport,
 } from '../../utils/cadGeometry';
 import { getEffectiveModelBounds, getUnitScaleFactor } from '../../utils/cadParser';
 import { convertDwgToDxf } from '../../utils/api';
@@ -687,7 +691,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   }, [drawing?.id, handleFitExtents]);
 
 
-  // Snapping logic
+  // Snapping logic with Endpoint, Midpoint, Center, and Nearest snapping
   const findSnapPoint = useCallback(
     (worldP: CadPoint): CadPoint | null => {
       if (!drawing || !snapEnabled) return null;
@@ -695,9 +699,17 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       let closest: CadPoint | null = null;
       let minDistance = snapThresholdWorld;
 
-      for (const ent of drawing.entities) {
+      // Candidate entities from spatial index if available
+      const candidates: CadEntity[] = drawing.spatialIndex
+        ? Array.from(queryPoint(drawing.spatialIndex, worldP.x, worldP.y, snapThresholdWorld))
+            .map((idx) => drawing.entities[idx])
+            .filter(Boolean)
+        : drawing.entities;
+
+      for (const ent of candidates) {
         if (!drawing.layers[ent.layer]?.visible) continue;
 
+        // Endpoints & vertices
         if (ent.vertices) {
           for (const v of ent.vertices) {
             const d = distanceBetween(worldP, v);
@@ -706,7 +718,27 @@ export const CadViewport: React.FC<CadViewportProps> = ({
               closest = v;
             }
           }
+          // Midpoints along polyline segments
+          const count = ent.vertices.length;
+          for (let j = 0; j < (ent.isClosed ? count : count - 1); j++) {
+            const mid = midpoint(ent.vertices[j], ent.vertices[(j + 1) % count]);
+            const d = distanceBetween(worldP, mid);
+            if (d < minDistance) {
+              minDistance = d;
+              closest = mid;
+            }
+          }
+        } else if (ent.startPoint && ent.endPoint) {
+          const d1 = distanceBetween(worldP, ent.startPoint);
+          if (d1 < minDistance) { minDistance = d1; closest = ent.startPoint; }
+          const d2 = distanceBetween(worldP, ent.endPoint);
+          if (d2 < minDistance) { minDistance = d2; closest = ent.endPoint; }
+          const mid = midpoint(ent.startPoint, ent.endPoint);
+          const dm = distanceBetween(worldP, mid);
+          if (dm < minDistance) { minDistance = dm; closest = mid; }
         }
+
+        // Centers for CIRCLE and ARC
         if (ent.center) {
           const d = distanceBetween(worldP, ent.center);
           if (d < minDistance) {
@@ -720,18 +752,27 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     [drawing, snapEnabled, scale]
   );
 
-  // Hit-testing single entity
+  // Hit-testing single entity (accelerated with spatial index)
   const getEntityAt = useCallback(
     (worldP: CadPoint, isEligible: (entity: CadEntity) => boolean = () => true): CadEntity | null => {
       if (!drawing) return null;
       const threshold = 10 / scale;
 
-      for (let i = drawing.entities.length - 1; i >= 0; i--) {
-        const ent = drawing.entities[i];
+      const candidates: CadEntity[] = drawing.spatialIndex
+        ? Array.from(queryPoint(drawing.spatialIndex, worldP.x, worldP.y, threshold))
+            .map((idx) => drawing.entities[idx])
+            .filter(Boolean)
+        : drawing.entities;
+
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const ent = candidates[i];
         if (!drawing.layers[ent.layer]?.visible) continue;
         if (!isEligible(ent)) continue;
 
-        if (ent.type === 'LINE' && ent.startPoint && ent.endPoint) {
+        if (ent.type === 'POINT' && ent.startPoint) {
+          const dist = distanceBetween(worldP, ent.startPoint);
+          if (dist <= threshold * 1.5) return ent;
+        } else if (ent.type === 'LINE' && ent.startPoint && ent.endPoint) {
           const dist = pointToSegmentDistance(worldP, ent.startPoint, ent.endPoint);
           if (dist <= threshold) return ent;
         } else if ((ent.type === 'LWPOLYLINE' || ent.type === 'POLYLINE') && ent.vertices) {
@@ -748,7 +789,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         } else if (ent.type === 'ARC' && ent.center && ent.radius !== undefined) {
           const d = distanceBetween(worldP, ent.center);
           if (Math.abs(d - ent.radius) <= threshold) return ent;
-        } else if (ent.type === 'SOLID' && ent.vertices) {
+        } else if ((ent.type === 'SOLID' || ent.type === 'HATCH') && ent.vertices) {
           const count = ent.vertices.length;
           for (let j = 0; j < count; j++) {
             const p1 = ent.vertices[j];
@@ -921,8 +962,22 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       ctx.restore();
     }
 
+    // Viewport Frustum Culling via Spatial Index
+    const vMin = screenToWorld(-50, height + 50, height);
+    const vMax = screenToWorld(width + 50, -50, height);
+    const vMinX = Math.min(vMin.x, vMax.x);
+    const vMaxX = Math.max(vMin.x, vMax.x);
+    const vMinY = Math.min(vMin.y, vMax.y);
+    const vMaxY = Math.max(vMin.y, vMax.y);
+
+    const visibleEntities: CadEntity[] = (drawing.spatialIndex && drawing.entities.length > 250)
+      ? Array.from(queryViewport(drawing.spatialIndex, vMinX, vMinY, vMaxX, vMaxY))
+          .map((i) => drawing.entities[i])
+          .filter(Boolean)
+      : drawing.entities;
+
     // Render CAD Entities
-    drawing.entities.forEach((ent) => {
+    visibleEntities.forEach((ent) => {
       const layer = drawing.layers[ent.layer];
       if (layer && !layer.visible) return;
 
@@ -960,10 +1015,35 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           }
         }
         ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = baseWeight;
+        ctx.lineWidth = Math.max(0.8, baseWeight);
+      }
+
+      // Linetype dash pattern support
+      const ltName = (ent.lineTypeName || layer?.lineTypeName || 'CONTINUOUS').toUpperCase();
+      const lt = drawing.linetypes?.[ltName];
+      if (lt && lt.pattern && lt.pattern.length > 0) {
+        const dashScreen = lt.pattern.map((p) => Math.max(1, Math.abs(p) * scale * 0.05));
+        ctx.setLineDash(dashScreen);
+      } else {
+        ctx.setLineDash([]);
       }
 
       switch (ent.type) {
+        case 'POINT': {
+          if (ent.startPoint) {
+            const p = worldToScreen(ent.startPoint, height);
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(p.x - 4, p.y); ctx.lineTo(p.x + 4, p.y);
+            ctx.moveTo(p.x, p.y - 4); ctx.lineTo(p.x, p.y + 4);
+            ctx.stroke();
+          }
+          break;
+        }
+
         case 'LINE': {
           if (ent.startPoint && ent.endPoint) {
             const p1 = worldToScreen(ent.startPoint, height);
@@ -978,6 +1058,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
               const midX = (p1.x + p2.x) / 2;
               const midY = (p1.y + p2.y) / 2;
               ctx.save();
+              ctx.setLineDash([]);
               ctx.fillStyle = theme === 'paper' ? '#475569' : '#38bdf8';
               ctx.font = '10px JetBrains Mono, monospace';
               ctx.textAlign = 'center';
@@ -985,6 +1066,24 @@ export const CadViewport: React.FC<CadViewportProps> = ({
               ctx.fillText(`${ent.length.toFixed(2)}${currentUnit}`, midX, midY - 2);
               ctx.restore();
             }
+          }
+          break;
+        }
+
+        case 'HATCH': {
+          if (ent.vertices && ent.vertices.length >= 3) {
+            ctx.beginPath();
+            const first = worldToScreen(ent.vertices[0], height);
+            ctx.moveTo(first.x, first.y);
+            for (let i = 1; i < ent.vertices.length; i++) {
+              const p = worldToScreen(ent.vertices[i], height);
+              ctx.lineTo(p.x, p.y);
+            }
+            ctx.closePath();
+            const hatchFill = layer?.color || ent.color || '#64748B';
+            ctx.fillStyle = hatchFill.startsWith('#') && hatchFill.length === 7 ? `${hatchFill}30` : 'rgba(100, 116, 139, 0.2)';
+            ctx.fill();
+            ctx.stroke();
           }
           break;
         }
@@ -1004,6 +1103,10 @@ export const CadViewport: React.FC<CadViewportProps> = ({
               if (isSelected || isCompleted) {
                 ctx.fillStyle = isCompleted ? 'rgba(74, 222, 128, 0.2)' : theme === 'paper' ? '#0284c720' : '#06b6d415';
                 ctx.fill();
+              } else if (ent.sourceType === 'HATCH') {
+                const hatchFill = layer?.color || ent.color || '#64748B';
+                ctx.fillStyle = hatchFill.startsWith('#') && hatchFill.length === 7 ? `${hatchFill}25` : 'rgba(100, 116, 139, 0.15)';
+                ctx.fill();
               }
             }
             ctx.stroke();
@@ -1013,6 +1116,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
               const c = polygonCentroid(ent.vertices);
               const cs = worldToScreen(c, height);
               ctx.save();
+              ctx.setLineDash([]);
               ctx.fillStyle = theme === 'paper' ? '#0f766e' : '#34d399';
               ctx.font = 'bold 10px JetBrains Mono, monospace';
               ctx.textAlign = 'center';
@@ -1074,11 +1178,33 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         case 'TEXT':
         case 'MTEXT': {
           if (ent.startPoint && ent.text && (showCadText || isSelected)) {
+            const textH = ent.textHeight || 1.0;
+            const screenH = textH * scale;
+            if (screenH < 2.5 && !isSelected) {
+              // skip unreadably tiny text for smooth rendering
+              break;
+            }
             const p = worldToScreen(ent.startPoint, height);
             const textFillColor = theme === 'paper' ? '#0f172a' : (layer?.color || ent.color || themeColors.text);
+            const fontSize = Math.max(9, Math.min(screenH, 120));
+
+            ctx.save();
+            ctx.setLineDash([]);
+            ctx.translate(p.x, p.y);
+            if (ent.textRotation) {
+              ctx.rotate((-ent.textRotation * Math.PI) / 180);
+            }
             ctx.fillStyle = textFillColor;
-            ctx.font = '11px JetBrains Mono, monospace';
-            ctx.fillText(ent.text, p.x, p.y);
+            ctx.font = `${Math.round(fontSize)}px "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif`;
+            ctx.textBaseline = 'top';
+            ctx.textAlign = (ent.textAlign === 'center' ? 'center' : ent.textAlign === 'right' ? 'right' : 'left');
+
+            const lines = ent.text.split('\n');
+            const lineHeight = fontSize * 1.25;
+            lines.forEach((line, lineIdx) => {
+              ctx.fillText(line, 0, lineIdx * lineHeight);
+            });
+            ctx.restore();
           }
           break;
         }
@@ -1089,6 +1215,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             const p2 = worldToScreen(ent.endPoint, height);
             ctx.strokeStyle = '#38bdf8';
             ctx.lineWidth = 1.2;
+            ctx.setLineDash([]);
             ctx.beginPath();
             ctx.moveTo(p1.x, p1.y);
             ctx.lineTo(p2.x, p2.y);
