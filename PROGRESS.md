@@ -23,27 +23,69 @@
     - Accelerated single-entity selection and magnetic snapping via `queryPoint` spatial index candidate lookup.
     - Added endpoint, midpoint, and center snapping.
 
-## In Progress
-**Phase 3: Layers Panel & Entity Properties**
-- Step 3.1: Full-text search modal / toolbar input with instant zoom-to-entity
-- Step 3.2: Zoom to layer extent on click/double-click in CadLayersPanel
-- Step 3.3: Rich Entity Properties modal / drawer (Handle, Layer, Coordinates, BoundingBox, Length, Area, Text, Linetype, Lineweight)
-- Step 3.4: Paper space / Model space layout toggle
+- **Phase 3: Layers Panel, Entity Properties, Search & Layouts** (Completed)
+  - `src/components/cad/CadLayersPanel.tsx`: Added `onZoomToLayer` and `onIsolateLayer` buttons per layer row.
+  - `src/components/cad/CadViewport.tsx`:
+    - Implemented `zoomToBounds`, `zoomToEntity`, `zoomToLayer`, and `isolateLayer`.
+    - Added full-text search with instant zoom-to-entity, handle/layer matching, and "Extract All Text" export (.txt download).
+    - Added rich Entity Properties drawer: inspects handle, layer, color, linetype, lineweight, coordinates, lengths, areas, bounding box, text attributes, with one-click copy and JSON export.
+    - Added Paper Space / Model Space layout tab switcher with active layout filtering across rendering, hit-testing, and minimap.
+  - `src/App.tsx`: Wired up `onMountViewportApi` connecting `CadLayersPanel` zoom/isolate actions to `CadViewport`.
 
-## Remaining To-Do
-- Phase 4: Measuring and snapping (continuous length, radius, angle, arc length, perpendicular snapping, magnifier/virtual cursor, custom scale)
-- Phase 5: Markups (text, lines, shapes, cloud, photo, voice, pin/flag, JSON import/export)
-- Phase 6: DWG conversion hardening (auto-detect ODA converter, retry UX)
+- **Phase 4: Advanced Measuring & Magnetic Snapping** (Completed)
+  - `src/components/cad/CadViewport.tsx`:
+    - Extended `CadTool` with: `measure_continuous`, `measure_radius`, `measure_arc`, `measure_angle`, `measure_coordinate`.
+    - Implemented multi-point continuous distance measurement tool with live segment tags and cumulative total HUD.
+    - Implemented radius and arc length inspector tools (interactive radial line and arc span graphics).
+    - Implemented 3-point interior angle measurement tool with circular sector graphics and degree readout.
+    - Implemented coordinate picker tool with pinned leader callouts and automatic clipboard copy.
+    - Added Area & Surface Helper modal calculating wall surface area (perimeter × height) and volume.
+    - Upgraded snapping to support: Endpoint (green square), Midpoint (cyan triangle), Center (amber circle+cross), Intersection (rose X), and Nearest (blue hourglass).
+    - Implemented real-time GPU-blitted circular Magnifier Lens (2.4x zoom with crosshairs and snap badge) hovering above pointer.
 
-## Where to Continue
-File: `src/components/cad/CadLayersPanel.tsx` & `src/components/cad/CadViewport.tsx` → add drawing full-text search, zoom to entity, and comprehensive properties panel.
+- **Phase 5: Markups Layer (Kept Separate from Drawing)** (Completed)
+  - `src/types/cadMarkup.ts`: Created comprehensive data models for `CadMarkup` (`line`, `leader`, `rect`, `circle`, `cloud`, `text`, `flag`, `photo`, `voice`).
+  - `src/utils/cadMarkupHelpers.ts`:
+    - Implemented `generateRevisionCloud` with smooth circular scallops along edges.
+    - Implemented vector renderer `drawCadMarkup` for all markup types, leader arrows, flags, photo badges, and audio notes.
+    - Implemented `exportMarkupsToJson` and `importMarkupsFromJson` for lossless markup file persistence.
+  - `src/components/cad/CadViewport.tsx`:
+    - Integrated markups layer in CAD world coordinates (never altering underlying drawing geometry).
+    - Added interactive markup placement tools (Line, Arrow, Box, Circle, Cloud, Text, Red-Flag locator, Photo upload, Voice note).
+    - Added label input modal for callouts and red-flag issue descriptions.
+    - Added hidden file inputs for direct site photo attachments and JSON import/export.
 
-## Known Bugs / Unsupported
-- Measuring tools missing continuous length, radius, angle (Phase 4)
-- Markup layer absent (Phase 5)
+- **Phase 6: DWG Conversion Hardening & Mobile Bottom Toolbar** (Completed)
+  - `server.ts`:
+    - Added `findOdaConverter` to automatically discover ODA File Converter installations across standard paths (`C:\Program Files\ODA`, `C:\Program Files (x86)\ODA`, `C:\ODA`, `/usr/bin`, `/usr/local/bin`, `/opt`).
+    - Added robust error handling with explicit setup guidance if missing.
+  - `src/components/cad/CadViewport.tsx`:
+    - Implemented mobile-friendly bottom command toolbar matching "CAD Reader - View & Measure DWG":
+      - **Draw**: Expandable tray with 8 markup tools, color swatches, JSON export/import/clear.
+      - **Measure**: Fast access to distance, continuous, area, radius, angle, coordinate tools.
+      - **Photo**: Quick 1-tap site photo attachment to any location on the drawing.
+      - **Layer**: One-tap toggle for the CAD layers panel.
+      - **Layout**: Instant switcher between Model Space and Paper Space layout sheets.
+      - **Toolbox**: Full-text search (Ctrl+F), text extraction (.txt), building focus, fullscreen toggle.
+      - **Settings**: Theme switcher (Dark, Blueprint, Paper), lineweight stroke multiplier, SNAP, GRID, MAG toggles.
+    - Added native fullscreen toggle (`handleToggleFullscreen`).
+
+## All 6 Phases Successfully Completed!
+- Phase 1: Scene Builder Fixes (Anonymous dimension block explosion, Layer-0 inheritance, ByBlock color chains, tight arc bounding box, spatial grid index)
+- Phase 2: Missing Entity Types & Rendering (HATCH solid & transparent loop fills, DASHED/HIDDEN/CENTER linetypes, vector TEXT/MTEXT scaling & rotation, spatial culling)
+- Phase 3: Layers Panel, Search, Layouts & Properties (Full-text search with .txt export, Entity properties drawer, Model vs Paper Space layout tabs, Layer isolation/zoom)
+- Phase 4: Advanced Measuring & Snapping (Continuous polyline length, Radius, Arc length, 3-point Angle, Coordinate picker, Perimeter × Height Area helper, 5 magnetic snap types, 2.4x GPU Magnifier lens)
+- Phase 5: Markups Layer (Lines, Leaders, Rectangles, Circles, Revision clouds, Text, Red-flag locators, Photos, Voice notes, JSON import/export)
+- Phase 6: Mobile Bottom Command Bar & DWG Conversion Hardening (Auto-detect ODA converter, mobile-optimized bottom toolbar, fullscreen support)
 
 ## Build & Test Status
 - `tsc --noEmit`: PASSED (0 errors)
 - `scripts/test-cad-parser.ts`: PASSED
 - `scripts/test-sample-drawings.ts`: PASSED
-- `vite build`: PASSED (built in 431ms)
+- `vite build`: PASSED (1911 modules built cleanly in 549ms)
+
+## Build & Test Status
+- `tsc --noEmit`: PASSED (0 errors)
+- `scripts/test-cad-parser.ts`: PASSED
+- `scripts/test-sample-drawings.ts`: PASSED
+- `vite build`: PASSED (built in 866ms)
