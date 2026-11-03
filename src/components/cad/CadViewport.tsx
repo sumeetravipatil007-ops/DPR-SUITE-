@@ -111,7 +111,10 @@ const projectPointToWallLine = (
     });
   });
 
-  return closest ? { point: closest.point, entityId: closest.entityId } : null;
+  const result: { point: CadPoint; entityId: string } | null = closest
+    ? { point: (closest as { point: CadPoint; entityId: string }).point, entityId: (closest as { point: CadPoint; entityId: string }).entityId }
+    : null;
+  return result;
 };
 
 const createWallFootprint = (start: CadPoint, end: CadPoint, thickness: number): CadPoint[] => {

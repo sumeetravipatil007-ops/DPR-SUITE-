@@ -1,4 +1,4 @@
-import { CadEntity, CadPoint } from '../types/cad';
+import { CadBounds, CadEntity, CadPoint, SpatialIndex } from '../types/cad';
 
 export function distanceBetween(p1: CadPoint, p2: CadPoint): number {
   const dx = p2.x - p1.x;
@@ -246,4 +246,167 @@ export function isEntityInSelectionBox(
 export function formatMeasurement(value: number, unit: string, decimals = 2): string {
   if (isNaN(value)) return `0.00 ${unit}`;
   return `${value.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} ${unit}`;
+}
+
+/**
+ * Computes a tight bounding box for an arc (not the full circle).
+ */
+export function arcBoundingBox(
+  cx: number, cy: number, r: number,
+  startAngle: number, endAngle: number
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  // Normalize angles to [0, 2π)
+  let a0 = ((startAngle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  let a1 = ((endAngle % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  if (a1 <= a0) a1 += 2 * Math.PI;
+
+  // Start with the arc endpoints
+  let minX = cx + r * Math.cos(a0);
+  let maxX = minX;
+  let minY = cy + r * Math.sin(a0);
+  let maxY = minY;
+
+  const ex = cx + r * Math.cos(a1);
+  const ey = cy + r * Math.sin(a1);
+  minX = Math.min(minX, ex); maxX = Math.max(maxX, ex);
+  minY = Math.min(minY, ey); maxY = Math.max(maxY, ey);
+
+  // Check the four cardinal directions
+  const cardinals = [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2, 2 * Math.PI, 5 * Math.PI / 2, 3 * Math.PI, 7 * Math.PI / 2];
+  for (const angle of cardinals) {
+    if (angle > a0 && angle < a1) {
+      const px = cx + r * Math.cos(angle);
+      const py = cy + r * Math.sin(angle);
+      minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+      minY = Math.min(minY, py); maxY = Math.max(maxY, py);
+    }
+  }
+
+  return { minX, minY, maxX, maxY };
+}
+
+/**
+ * Angle between two vectors (from p1 to vertex and from p3 to vertex), in radians.
+ */
+export function angleBetween(p1: CadPoint, vertex: CadPoint, p3: CadPoint): number {
+  const v1x = p1.x - vertex.x;
+  const v1y = p1.y - vertex.y;
+  const v2x = p3.x - vertex.x;
+  const v2y = p3.y - vertex.y;
+  const dot = v1x * v2x + v1y * v2y;
+  const cross = v1x * v2y - v1y * v2x;
+  return Math.atan2(Math.abs(cross), dot);
+}
+
+/**
+ * Returns midpoint of a segment.
+ */
+export function midpoint(p1: CadPoint, p2: CadPoint): CadPoint {
+  return { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+}
+
+/**
+ * Finds the closest point on a segment to the given point, and returns it with its parameter t.
+ */
+export function closestPointOnSegment(p: CadPoint, a: CadPoint, b: CadPoint): { point: CadPoint; t: number; dist: number } {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const l2 = abx * abx + aby * aby;
+  if (l2 < 1e-12) return { point: { x: a.x, y: a.y }, t: 0, dist: distanceBetween(p, a) };
+  let t = ((p.x - a.x) * abx + (p.y - a.y) * aby) / l2;
+  t = Math.max(0, Math.min(1, t));
+  const point = { x: a.x + t * abx, y: a.y + t * aby };
+  return { point, t, dist: distanceBetween(p, point) };
+}
+
+/**
+ * Tests if two line segments intersect. Returns intersection point or null.
+ */
+export function segmentIntersection(
+  a1: CadPoint, a2: CadPoint, b1: CadPoint, b2: CadPoint
+): CadPoint | null {
+  const d1x = a2.x - a1.x, d1y = a2.y - a1.y;
+  const d2x = b2.x - b1.x, d2y = b2.y - b1.y;
+  const denom = d1x * d2y - d1y * d2x;
+  if (Math.abs(denom) < 1e-12) return null; // parallel
+
+  const t = ((b1.x - a1.x) * d2y - (b1.y - a1.y) * d2x) / denom;
+  const u = ((b1.x - a1.x) * d1y - (b1.y - a1.y) * d1x) / denom;
+
+  if (t >= -1e-9 && t <= 1 + 1e-9 && u >= -1e-9 && u <= 1 + 1e-9) {
+    return { x: a1.x + t * d1x, y: a1.y + t * d1y };
+  }
+  return null;
+}
+
+// ── Spatial Index ────────────────────────────────────────────────────────────
+
+/**
+ * Builds a grid-based spatial index over entity bounding boxes.
+ * @param entities Array of entities (must have boundingBox set)
+ * @param bounds Global drawing bounds
+ * @param targetCells Approximate grid resolution per axis (default 64)
+ */
+export function buildSpatialIndex(
+  entities: CadEntity[],
+  bounds: CadBounds,
+  targetCells = 64,
+): SpatialIndex {
+  const w = Math.max(bounds.width, 1e-6);
+  const h = Math.max(bounds.height, 1e-6);
+  const cellSize = Math.max(w, h) / targetCells;
+  const cells = new Map<string, number[]>();
+
+  for (let i = 0; i < entities.length; i++) {
+    const bb = entities[i].boundingBox;
+    if (!bb) continue;
+    const c0 = Math.floor((bb.minX - bounds.minX) / cellSize);
+    const c1 = Math.floor((bb.maxX - bounds.minX) / cellSize);
+    const r0 = Math.floor((bb.minY - bounds.minY) / cellSize);
+    const r1 = Math.floor((bb.maxY - bounds.minY) / cellSize);
+    for (let c = c0; c <= c1; c++) {
+      for (let r = r0; r <= r1; r++) {
+        const key = `${c},${r}`;
+        let list = cells.get(key);
+        if (!list) { list = []; cells.set(key, list); }
+        list.push(i);
+      }
+    }
+  }
+
+  return { cellSize, cells, bounds };
+}
+
+/**
+ * Query entities whose bounding boxes overlap a viewport rectangle.
+ * Returns a Set of entity indices.
+ */
+export function queryViewport(
+  index: SpatialIndex,
+  vMinX: number, vMinY: number, vMaxX: number, vMaxY: number,
+): Set<number> {
+  const result = new Set<number>();
+  const c0 = Math.floor((vMinX - index.bounds.minX) / index.cellSize);
+  const c1 = Math.floor((vMaxX - index.bounds.minX) / index.cellSize);
+  const r0 = Math.floor((vMinY - index.bounds.minY) / index.cellSize);
+  const r1 = Math.floor((vMaxY - index.bounds.minY) / index.cellSize);
+  for (let c = c0; c <= c1; c++) {
+    for (let r = r0; r <= r1; r++) {
+      const list = index.cells.get(`${c},${r}`);
+      if (list) for (const idx of list) result.add(idx);
+    }
+  }
+  return result;
+}
+
+/**
+ * Query entities near a world point (for hit-testing).
+ * Returns entity indices in the cell(s) surrounding the point.
+ */
+export function queryPoint(
+  index: SpatialIndex,
+  x: number, y: number,
+  radius: number,
+): Set<number> {
+  return queryViewport(index, x - radius, y - radius, x + radius, y + radius);
 }

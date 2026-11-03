@@ -33,7 +33,8 @@ export function getStoredProjects(): Project[] {
             floor.drawing.unitScaleFactor = 0.001;
           }
           if (floor.drawing.layers) {
-            const layerValues = Object.values(floor.drawing.layers);
+            const drawingLayers = floor.drawing.layers;
+            const layerValues = Object.values(drawingLayers);
             const isAllGray =
               layerValues.length > 2 &&
               layerValues.every(
@@ -41,8 +42,8 @@ export function getStoredProjects(): Project[] {
               );
             if (isAllGray) {
               let idx = 0;
-              Object.keys(floor.drawing.layers).forEach((name) => {
-                floor.drawing.layers[name].color = suggestLayerColor(name, idx++);
+              Object.keys(drawingLayers).forEach((name) => {
+                drawingLayers[name].color = suggestLayerColor(name, idx++);
               });
             }
           }

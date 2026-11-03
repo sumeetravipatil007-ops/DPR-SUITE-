@@ -11,7 +11,9 @@ export type CadEntityType =
   | 'SOLID'
   | 'HATCH'
   | 'INSERT'
-  | 'DIMENSION';
+  | 'DIMENSION'
+  | 'LEADER'
+  | 'POINT';
 
 export interface CadPoint {
   x: number;
@@ -27,6 +29,7 @@ export interface CadEntity {
   color?: string;
   lineWeight?: number;
   lineTypeName?: string;
+  linetypeScale?: number;
   // Specific geometry
   vertices?: CadPoint[];
   startPoint?: CadPoint;
@@ -36,6 +39,9 @@ export interface CadEntity {
   startAngle?: number;
   endAngle?: number;
   text?: string;
+  textHeight?: number;
+  textRotation?: number;
+  textAlign?: string;
   isClosed?: boolean;
   // Calculated geometry
   length?: number; // in drawing units
@@ -47,6 +53,7 @@ export interface CadEntity {
     maxX: number;
     maxY: number;
   };
+  handle?: string;
   raw?: any;
 }
 
@@ -56,6 +63,8 @@ export interface CadLayer {
   visible: boolean;
   locked: boolean;
   entityCount: number;
+  lineTypeName?: string;
+  lineWeight?: number;
 }
 
 export type DrawingUnit = 'mm' | 'cm' | 'm' | 'in' | 'ft';
@@ -69,6 +78,19 @@ export interface CadBounds {
   height: number;
 }
 
+/** Simple grid-based spatial index for fast hit-testing and viewport culling */
+export interface SpatialIndex {
+  cellSize: number;
+  cells: Map<string, number[]>; // "col,row" -> entity indices
+  bounds: CadBounds;
+}
+
+export interface CadLinetype {
+  name: string;
+  pattern: number[]; // dash-gap pattern in drawing units (positive=dash, negative=gap)
+  description?: string;
+}
+
 export interface CadDrawingData {
   id: string;
   fileName: string;
@@ -80,5 +102,9 @@ export interface CadDrawingData {
   entities: CadEntity[];
   bounds: CadBounds;
   modelBounds?: CadBounds; // Tight building cluster bounds (excludes remote title blocks / layout sheets)
+  spatialIndex?: SpatialIndex;
+  linetypes?: Record<string, CadLinetype>;
+  textStyles?: Record<string, { height?: number; widthFactor?: number; fontFamily?: string }>;
+  layouts?: string[]; // available layout names (model + paper space tabs)
 }
 

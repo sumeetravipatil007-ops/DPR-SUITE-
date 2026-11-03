@@ -4,11 +4,13 @@ import {
   CadDrawingData,
   CadEntity,
   CadLayer,
+  CadLinetype,
   CadPoint,
   DrawingUnit,
+  SpatialIndex,
 } from '../types/cad';
 import {
-
+  arcBoundingBox,
   calculateBoundingBox,
   distanceBetween,
   polygonArea,
@@ -16,6 +18,7 @@ import {
   arcLength,
   circleArea,
   interpolateBulge,
+  buildSpatialIndex,
 } from './cadGeometry';
 import { getAciColor, suggestLayerColor } from './dxfColors';
 
@@ -39,6 +42,47 @@ function sanitizeDxf(dxf: string): string {
   // Fix LINE entity where point 2 Y-coordinate code was set to 20 instead of 21:
   cleaned = cleaned.replace(/(11\n[^\n]+\n)20(\n)/g, '$121$2');
   return cleaned;
+}
+
+export const STANDARD_CAD_LINETYPES: Record<string, CadLinetype> = {
+  CONTINUOUS: { name: 'CONTINUOUS', pattern: [], description: 'Solid line' },
+  DASHED: { name: 'DASHED', pattern: [12, -6], description: 'Dashed line' },
+  DASHED2: { name: 'DASHED2', pattern: [6, -3], description: 'Dashed (0.5x)' },
+  DASHEDX2: { name: 'DASHEDX2', pattern: [24, -12], description: 'Dashed (2x)' },
+  HIDDEN: { name: 'HIDDEN', pattern: [6, -3], description: 'Hidden line' },
+  HIDDEN2: { name: 'HIDDEN2', pattern: [3, -1.5], description: 'Hidden (0.5x)' },
+  HIDDENX2: { name: 'HIDDENX2', pattern: [12, -6], description: 'Hidden (2x)' },
+  CENTER: { name: 'CENTER', pattern: [32, -6, 6, -6], description: 'Center line' },
+  CENTER2: { name: 'CENTER2', pattern: [16, -3, 3, -3], description: 'Center (0.5x)' },
+  CENTERX2: { name: 'CENTERX2', pattern: [64, -12, 12, -12], description: 'Center (2x)' },
+  PHANTOM: { name: 'PHANTOM', pattern: [32, -6, 6, -6, 6, -6], description: 'Phantom line' },
+  PHANTOM2: { name: 'PHANTOM2', pattern: [16, -3, 3, -3, 3, -3], description: 'Phantom (0.5x)' },
+  DOT: { name: 'DOT', pattern: [1, -6], description: 'Dotted line' },
+  DOT2: { name: 'DOT2', pattern: [0.5, -3], description: 'Dotted (0.5x)' },
+  DASHDOT: { name: 'DASHDOT', pattern: [12, -6, 1, -6], description: 'Dash dot' },
+  DASHDOT2: { name: 'DASHDOT2', pattern: [6, -3, 0.5, -3], description: 'Dash dot (0.5x)' },
+  BORDER: { name: 'BORDER', pattern: [12, -6, 12, -6, 1, -6], description: 'Border' },
+  DIVIDE: { name: 'DIVIDE', pattern: [12, -6, 1, -6, 1, -6], description: 'Divide' },
+};
+
+/**
+ * Cleans MTEXT formatting control codes (e.g. \P, \f, \H, \W, \C, %%c, %%d, %%p)
+ */
+export function cleanDxfText(raw: string): string {
+  if (!raw) return '';
+  let s = String(raw);
+  s = s.replace(/%%c/gi, 'Ø')
+       .replace(/%%d/gi, '°')
+       .replace(/%%p/gi, '±')
+       .replace(/%%u/gi, '')
+       .replace(/%%o/gi, '');
+  s = s.replace(/\\P/gi, '\n');
+  s = s.replace(/\\[A-Za-z][^;]*;/g, '');
+  s = s.replace(/\\S([^;^/]+)[\^/]([^;]*);/g, '$1/$2');
+  s = s.replace(/[{}]/g, '');
+  s = s.replace(/\\\\/g, '\\').replace(/\\\{/g, '{').replace(/\\\}/g, '}');
+  s = s.replace(/\\~/g, ' ');
+  return s.trim();
 }
 
 /**
@@ -414,10 +458,40 @@ export function parseDxfString(
     entityCounter++;
     const sourceId = String(ent.handle ?? `ent_${entityCounter}_${ent.type}`);
     const id = instancePrefix ? `${instancePrefix}/${sourceId}` : sourceId;
+    const entHandle = ent.handle || sourceId;
+    const entLinetype = ent.lineType || ent.lineTypeName || layers[layerName]?.lineTypeName || 'CONTINUOUS';
+    const entLineweight = Number.isFinite(ent.lineweight) && ent.lineweight >= 0
+      ? ent.lineweight / 100
+      : (Number.isFinite(ent.lineWeight) ? ent.lineWeight : layers[layerName]?.lineWeight || 1.2);
 
     let entityObj: CadEntity | null = null;
 
     switch (ent.type) {
+      case 'POINT': {
+        const rawPt = ent.position || (ent.x !== undefined ? { x: ent.x, y: ent.y, z: ent.z || 0 } : ent.vertices?.[0]);
+        if (rawPt) {
+          const pt = transformBlockPoint(rawPt, blockTransforms);
+          updateGlobalBounds([pt]);
+          entityObj = {
+            id,
+            type: 'POINT',
+            layer: layerName,
+            color: entColor,
+            startPoint: pt,
+            vertices: [pt],
+            length: 0,
+            area: 0,
+            perimeter: 0,
+            boundingBox: { minX: pt.x - 0.1, minY: pt.y - 0.1, maxX: pt.x + 0.1, maxY: pt.y + 0.1 },
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
+            raw: ent,
+          };
+        }
+        break;
+      }
+
       case 'LINE': {
         if (ent.vertices && ent.vertices.length >= 2) {
           let p1: CadPoint = { x: ent.vertices[0].x, y: ent.vertices[0].y, z: ent.vertices[0].z || 0 };
@@ -441,6 +515,9 @@ export function parseDxfString(
             area: 0,
             perimeter: len,
             boundingBox: bbox,
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -489,6 +566,9 @@ export function parseDxfString(
               area,
               perimeter: len,
               boundingBox: bbox,
+              lineTypeName: entLinetype,
+              lineWeight: entLineweight,
+              handle: entHandle,
               raw: ent,
             };
           }
@@ -522,6 +602,9 @@ export function parseDxfString(
             perimeter: length,
             area: isClosed ? polygonArea(vertices) : 0,
             boundingBox: calculateBoundingBox(vertices),
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -539,7 +622,7 @@ export function parseDxfString(
             });
             const length = polylineLength(vertices, true);
             updateGlobalBounds(vertices);
-            entityObj = { id, type: 'LWPOLYLINE', sourceType: 'CIRCLE', layer: layerName, color: entColor, vertices, isClosed: true, length, perimeter: length, area: polygonArea(vertices), boundingBox: calculateBoundingBox(vertices), raw: ent };
+            entityObj = { id, type: 'LWPOLYLINE', sourceType: 'CIRCLE', layer: layerName, color: entColor, vertices, isClosed: true, length, perimeter: length, area: polygonArea(vertices), boundingBox: calculateBoundingBox(vertices), lineTypeName: entLinetype, lineWeight: entLineweight, handle: entHandle, raw: ent };
             break;
           }
           const r = ent.radius * blockTransforms.reduce((value, transform) => value * Math.abs(transform.scale.x), 1);
@@ -564,6 +647,9 @@ export function parseDxfString(
             perimeter: circum,
             area,
             boundingBox: bbox,
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -583,7 +669,7 @@ export function parseDxfString(
             });
             const length = polylineLength(vertices, false);
             updateGlobalBounds(vertices);
-            entityObj = { id, type: 'LWPOLYLINE', sourceType: 'ARC', layer: layerName, color: entColor, vertices, isClosed: false, length, perimeter: length, area: 0, boundingBox: calculateBoundingBox(vertices), raw: ent };
+            entityObj = { id, type: 'LWPOLYLINE', sourceType: 'ARC', layer: layerName, color: entColor, vertices, isClosed: false, length, perimeter: length, area: 0, boundingBox: calculateBoundingBox(vertices), lineTypeName: entLinetype, lineWeight: entLineweight, handle: entHandle, raw: ent };
             break;
           }
           let center: CadPoint = { x: ent.center.x, y: ent.center.y, z: ent.center.z || 0 };
@@ -597,12 +683,16 @@ export function parseDxfString(
           }
 
           const arcLen = arcLength(r, startAngle, endAngle);
-          const bboxPoints = [
-            { x: center.x - r, y: center.y - r },
-            { x: center.x + r, y: center.y + r },
-          ];
-          updateGlobalBounds(bboxPoints);
-          const bbox = calculateBoundingBox(bboxPoints);
+          const arcBox = arcBoundingBox(center.x, center.y, r, startAngle, endAngle);
+          const bbox = {
+            minX: arcBox.minX,
+            minY: arcBox.minY,
+            maxX: arcBox.maxX,
+            maxY: arcBox.maxY,
+            width: arcBox.maxX - arcBox.minX,
+            height: arcBox.maxY - arcBox.minY,
+          };
+          updateGlobalBounds([{ x: bbox.minX, y: bbox.minY }, { x: bbox.maxX, y: bbox.maxY }]);
 
           entityObj = {
             id,
@@ -617,6 +707,9 @@ export function parseDxfString(
             perimeter: arcLen,
             area: 0,
             boundingBox: bbox,
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -649,6 +742,9 @@ export function parseDxfString(
             perimeter: perim,
             area,
             boundingBox: bbox,
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -702,7 +798,7 @@ export function parseDxfString(
                 rotation,
               };
               const nestedTransforms = [...blockTransforms, transform];
-              const nestedPrefix = `${instancePrefix ? `${instancePrefix}/` : ''}${id}[${row},${column}]`;
+              const nestedPrefix = `${id}[${row},${column}]`;
               for (const childEnt of block.entities) {
                 processSingleEntity(childEnt, layerName, entColor, nestedTransforms, nestedPrefix);
               }
@@ -723,6 +819,9 @@ export function parseDxfString(
             length: 0,
             area: 0,
             boundingBox: { minX: pos.x - 0.2, minY: pos.y - 0.2, maxX: pos.x + 0.2, maxY: pos.y + 0.2 },
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -731,30 +830,75 @@ export function parseDxfString(
 
       case 'TEXT':
       case 'MTEXT': {
+        const rawText = ent.text || ent.string || '';
+        const cleanedText = cleanDxfText(rawText);
+        const textH = Number(ent.textHeight || ent.height) || 1.0;
+        const textRot = Number(ent.rotation) || 0;
         const p = transformBlockPoint({
           x: ent.startPoint ? ent.startPoint.x : ent.position ? ent.position.x : 0,
           y: ent.startPoint ? ent.startPoint.y : ent.position ? ent.position.y : 0,
           z: 0,
         }, blockTransforms);
-        updateGlobalBounds([p]);
+
+        const lines = (cleanedText || ' ').split('\n');
+        const maxLen = Math.max(...lines.map((l) => l.length), 1);
+        const approxWidth = maxLen * textH * 0.65;
+        const approxHeight = lines.length * textH * 1.25;
+        const rad = (textRot * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const corners = [
+          p,
+          { x: p.x + approxWidth * cos, y: p.y + approxWidth * sin },
+          { x: p.x - approxHeight * sin, y: p.y + approxHeight * cos },
+          { x: p.x + approxWidth * cos - approxHeight * sin, y: p.y + approxWidth * sin + approxHeight * cos },
+        ];
+        updateGlobalBounds(corners);
+        const bbox = calculateBoundingBox(corners);
+
         entityObj = {
           id,
           type: ent.type,
           layer: layerName,
           color: entColor,
           startPoint: p,
-          text: ent.text || ent.string || '',
+          text: cleanedText,
+          textHeight: textH,
+          textRotation: textRot,
+          textAlign: ent.halign || ent.alignment || 'left',
           length: 0,
           area: 0,
-          boundingBox: { minX: p.x, minY: p.y, maxX: p.x + 1.5, maxY: p.y + 0.6 },
+          perimeter: 0,
+          boundingBox: bbox,
+          lineTypeName: entLinetype,
+          lineWeight: entLineweight,
+          handle: entHandle,
           raw: ent,
         };
         break;
       }
 
       case 'DIMENSION': {
-        const rawStart = ent.linearOrAngularPoint1 || ent.start || ent.anchorPoint || ent.insertionPoint || { x: 0, y: 0 };
-        const rawEnd = ent.linearOrAngularPoint2 || ent.end || ent.middleOfText || rawStart;
+        const dimBlockName = ent.block || ent.name || ent.anonymousBlock;
+        const dimBlock = dimBlockName ? blocksMap[dimBlockName] : undefined;
+
+        if (dimBlock && Array.isArray(dimBlock.entities) && dimBlock.entities.length > 0) {
+          // Explode the anonymous block that CAD generated for this dimension
+          const nestedPrefix = `${id}[dim]`;
+          for (const childEnt of dimBlock.entities) {
+            processSingleEntity(childEnt, layerName, entColor, blockTransforms, nestedPrefix);
+          }
+          break;
+        }
+
+        // Fallback: draw dimension line from definition points (NEVER using 0,0 fallback)
+        const rawStart = ent.linearOrAngularPoint1 || ent.definitionPoint || ent.start;
+        const rawEnd = ent.linearOrAngularPoint2 || ent.end;
+        if (!rawStart || !rawEnd || (rawStart.x === 0 && rawStart.y === 0 && rawEnd.x === 0 && rawEnd.y === 0)) {
+          // If no valid definition points, skip to avoid bogus lines to (0,0)
+          break;
+        }
+
         const p1 = transformBlockPoint({ x: rawStart.x, y: rawStart.y, z: rawStart.z || 0 }, blockTransforms);
         const p2 = transformBlockPoint({ x: rawEnd.x, y: rawEnd.y, z: rawEnd.z || 0 }, blockTransforms);
         const len = distanceBetween(p1, p2);
@@ -767,11 +911,14 @@ export function parseDxfString(
           startPoint: p1,
           endPoint: p2,
           vertices: [p1, p2],
-          text: ent.text || (Number.isFinite(ent.actualMeasurement) ? String(ent.actualMeasurement) : `${len.toFixed(2)}`),
+          text: cleanDxfText(ent.text || (Number.isFinite(ent.actualMeasurement) ? String(ent.actualMeasurement) : `${len.toFixed(2)}`)),
           length: len,
           area: 0,
           perimeter: len,
           boundingBox: calculateBoundingBox([p1, p2]),
+          lineTypeName: entLinetype,
+          lineWeight: entLineweight,
+          handle: entHandle,
           raw: ent,
         };
         break;
@@ -788,6 +935,9 @@ export function parseDxfString(
             color: entColor,
             vertices,
             boundingBox: calculateBoundingBox(vertices),
+            lineTypeName: entLinetype,
+            lineWeight: entLineweight,
+            handle: entHandle,
             raw: ent,
           };
         }
@@ -842,6 +992,36 @@ export function parseDxfString(
     }
   }
 
+  // Extract custom or standard linetypes
+  const linetypes: Record<string, CadLinetype> = { ...STANDARD_CAD_LINETYPES };
+  if (parsed?.tables?.lineType?.lineTypes) {
+    for (const [name, ltData] of Object.entries<any>(parsed.tables.lineType.lineTypes)) {
+      const upperName = name.toUpperCase();
+      if (ltData && ltData.pattern && Array.isArray(ltData.pattern)) {
+        linetypes[upperName] = {
+          name: upperName,
+          pattern: ltData.pattern,
+          description: ltData.description || '',
+        };
+      }
+    }
+  }
+
+  // Extract text styles
+  const textStyles: Record<string, { height?: number; widthFactor?: number; fontFamily?: string }> = {};
+  if (parsed?.tables?.style?.styles) {
+    for (const [name, styleData] of Object.entries<any>(parsed.tables.style.styles)) {
+      textStyles[name] = {
+        height: styleData.fixedTextHeight,
+        widthFactor: styleData.widthFactor,
+        fontFamily: styleData.fontFamily || styleData.primaryFontFileName,
+      };
+    }
+  }
+
+  // Spatial Index for O(1)/O(K) hit-testing and fast viewport culling
+  const spatialIndex = buildSpatialIndex(entities, globalBounds);
+
   return {
     id: `drawing_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     fileName,
@@ -853,6 +1033,9 @@ export function parseDxfString(
     entities,
     bounds: globalBounds,
     modelBounds,
+    spatialIndex,
+    linetypes,
+    textStyles,
   };
 }
 
