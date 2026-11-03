@@ -18,3 +18,14 @@ View your app in AI Studio: https://ai.studio/apps/8d4329bc-cebb-4fef-9732-76b2d
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+
+## DWG Import
+
+DWG upload uses the locally installed ODA File Converter. Set `ODA_FILE_CONVERTER_PATH` to the converter executable before starting the server. For example, in PowerShell:
+
+```powershell
+$env:ODA_FILE_CONVERTER_PATH = 'C:\Program Files\ODA\ODAFileConverter\ODAFileConverter.exe'
+npm run dev
+```
+
+The server converts each uploaded DWG to ACAD2018 DXF in a temporary directory, returns the DXF text, and the browser passes it through the same CAD parser used for DXF uploads. ODA File Converter is a separate install and is not bundled with this project.

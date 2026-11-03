@@ -2,6 +2,8 @@ import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import DxfParser from 'dxf-parser';
 
@@ -140,6 +142,75 @@ async function startServer() {
         error: 'Failed to parse DXF geometry on server',
         details: err.message,
       });
+    }
+  });
+
+  app.post('/api/cad/convert-dwg', express.raw({ type: 'application/octet-stream', limit: '100mb' }), async (req: Request, res: Response) => {
+    const converterPath = process.env.ODA_FILE_CONVERTER_PATH;
+    if (!converterPath) {
+      return res.status(503).json({
+        success: false,
+        error: 'DWG conversion is not configured. Set ODA_FILE_CONVERTER_PATH to the ODA File Converter executable.',
+      });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ success: false, error: 'DWG file bytes are required.' });
+    }
+
+    let fileName = '';
+    try {
+      fileName = decodeURIComponent(String(req.header('X-File-Name') || 'drawing.dwg'));
+    } catch {
+      return res.status(400).json({ success: false, error: 'Invalid DWG filename.' });
+    }
+    fileName = path.basename(fileName);
+    if (!fileName.toLowerCase().endsWith('.dwg') || /[\0<>:"|?*]/.test(fileName)) {
+      return res.status(400).json({ success: false, error: 'A valid .dwg filename is required.' });
+    }
+
+    const temporaryRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'dpr-dwg-convert-'));
+    const inputDirectory = path.join(temporaryRoot, 'input');
+    const outputDirectory = path.join(temporaryRoot, 'output');
+    const inputPath = path.join(inputDirectory, fileName);
+    const outputName = `${path.parse(fileName).name}.dxf`;
+    const outputPath = path.join(outputDirectory, outputName);
+
+    try {
+      await fs.promises.mkdir(inputDirectory, { recursive: true });
+      await fs.promises.mkdir(outputDirectory, { recursive: true });
+      await fs.promises.writeFile(inputPath, req.body);
+
+      await new Promise<void>((resolve, reject) => {
+        const converter = spawn(converterPath, [inputDirectory, outputDirectory, 'ACAD2018', 'DXF', '0', '1', '*.dwg'], { windowsHide: true });
+        let errorOutput = '';
+        const timeout = setTimeout(() => {
+          converter.kill();
+          reject(new Error('ODA File Converter timed out after 120 seconds.'));
+        }, 120_000);
+        converter.stderr.on('data', (chunk: Buffer) => { errorOutput += chunk.toString(); });
+        converter.on('error', (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+        converter.on('close', (code) => {
+          clearTimeout(timeout);
+          if (code === 0) resolve();
+          else reject(new Error(errorOutput || `ODA File Converter exited with code ${code}.`));
+        });
+      });
+
+      const convertedDxf = await fs.promises.readFile(outputPath, 'utf8');
+      res.json({ success: true, fileName: outputName, dxfString: convertedDxf });
+    } catch (error: any) {
+      console.error('DWG conversion failed:', error);
+      res.status(422).json({
+        success: false,
+        error: error.code === 'ENOENT'
+          ? 'ODA File Converter executable was not found. Check ODA_FILE_CONVERTER_PATH.'
+          : error.message || 'DWG conversion failed.',
+      });
+    } finally {
+      await fs.promises.rm(temporaryRoot, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 

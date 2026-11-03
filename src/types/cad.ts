@@ -22,6 +22,7 @@ export interface CadPoint {
 export interface CadEntity {
   id: string;
   type: CadEntityType | string;
+  sourceType?: string;
   layer: string;
   color?: string;
   lineWeight?: number;

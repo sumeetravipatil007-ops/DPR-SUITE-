@@ -1,3 +1,5 @@
+import ACI_INDEX_COLORS from 'dxf-parser/dist/AutoCadColorIndex.js';
+
 // AutoCAD Color Index (ACI) standard mapping and CAD Layer color palette
 export const ACI_COLORS: Record<number, string> = {
   1: '#EF4444', // Red
@@ -63,9 +65,10 @@ export const CAD_PALETTE_COLORS = CAD_PALETTE_SWATCHES.map((s) => s.hex);
  */
 export function getAciColor(colorIndex?: number, defaultColor = '#94A3B8'): string {
   if (colorIndex === undefined || colorIndex === null) return defaultColor;
-  // If negative, AutoCAD means layer is off, but abs value is the color
   const absIndex = Math.abs(colorIndex);
   if (absIndex === 256 || absIndex === 0) return defaultColor; // BYLAYER or BYBLOCK
+  const rgb = ACI_INDEX_COLORS[absIndex];
+  if (typeof rgb === 'number') return `#${rgb.toString(16).padStart(6, '0').toUpperCase()}`;
   return ACI_COLORS[absIndex] || defaultColor;
 }
 

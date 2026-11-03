@@ -1,5 +1,6 @@
 import { CadDrawingData, CadEntity } from '../types/cad';
 import { ConstructionElement, ElementCategory } from '../types/project';
+import { inferCadElementCategory, isCadAnnotationLayer } from './cadClassification';
 
 export interface TakeoffCategorySummary {
   category: ElementCategory;
@@ -50,47 +51,32 @@ export function analyzeDrawingTakeoff(
     const layerLower = (ent.layer || '').toLowerCase();
     const type = ent.type;
 
-    if (type === 'TEXT' || type === 'MTEXT') {
-      return; // Skip text annotations from element geometry
-    }
+    if (['TEXT', 'MTEXT', 'DIMENSION', 'HATCH'].includes(type) || isCadAnnotationLayer(layerLower)) return;
 
     const lenMeters = (ent.length || 0) * scale;
     const areaSqMeters = (ent.area || 0) * scale * scale;
+    const layerCategory = inferCadElementCategory(ent.layer);
+    const isClosedShape = Boolean(ent.isClosed && ent.vertices && ent.vertices.length >= 3);
+    const bounds = ent.boundingBox;
+    const widthMeters = bounds ? (bounds.maxX - bounds.minX) * scale : 0;
+    const heightMeters = bounds ? (bounds.maxY - bounds.minY) * scale : 0;
+    const aspectRatio = Math.max(widthMeters, heightMeters) / Math.max(0.001, Math.min(widthMeters, heightMeters));
+    const excludedShapeLayer = /furn|door|window|glaz|hatch|area|room|zone|title|detail|out[\s_-]*line/i.test(layerLower);
 
-    // Classification heuristics based on layer naming & geometric characteristics
-    if (
-      layerLower.includes('col') ||
-      layerLower.includes('pillar') ||
-      (ent.isClosed && areaSqMeters > 0.04 && areaSqMeters < 1.2 && lenMeters < 6.0)
-    ) {
+    if (layerCategory === 'Column' || (
+      !layerCategory && !excludedShapeLayer && isClosedShape &&
+      areaSqMeters > 0.04 && areaSqMeters < 1.2 && aspectRatio <= 2.5
+    )) {
       columnEntities.push(ent);
-    } else if (
-      layerLower.includes('beam') ||
-      layerLower.includes('girder') ||
-      layerLower.includes('lintel')
-    ) {
+    } else if (layerCategory === 'Beam') {
       beamEntities.push(ent);
-    } else if (
-      layerLower.includes('slab') ||
-      layerLower.includes('floor') ||
-      layerLower.includes('roof') ||
-      (ent.isClosed && areaSqMeters >= 4.0)
-    ) {
+    } else if (layerCategory === 'Slab' || (
+      !layerCategory && !excludedShapeLayer && isClosedShape && areaSqMeters >= 4.0
+    )) {
       slabEntities.push(ent);
-    } else if (
-      layerLower.includes('door') ||
-      layerLower.includes('win') ||
-      layerLower.includes('open') ||
-      layerLower.includes('vent')
-    ) {
+    } else if (layerCategory === 'Door' || layerCategory === 'Window' || layerCategory === 'Opening') {
       openingEntities.push(ent);
-    } else if (
-      layerLower.includes('wall') ||
-      layerLower.includes('masonry') ||
-      layerLower.includes('partition') ||
-      (type === 'LINE' && lenMeters > 0.8) ||
-      (type === 'LWPOLYLINE' && !ent.isClosed && lenMeters > 0.8)
-    ) {
+    } else if (layerCategory === 'Wall') {
       wallEntities.push(ent);
     } else {
       otherEntities.push(ent);
@@ -155,25 +141,28 @@ export function analyzeDrawingTakeoff(
   // Columns
   columnEntities.forEach((ent, i) => {
     const arMeters = Number(((ent.area || 0) * scale * scale).toFixed(3));
-    const side = arMeters > 0 ? Math.sqrt(arMeters) : 0.45;
-    const colSide = Number(side.toFixed(2));
+    if (arMeters <= 0 || !ent.boundingBox) return;
+    const columnWidth = Number(((ent.boundingBox.maxX - ent.boundingBox.minX) * scale).toFixed(3));
+    const columnDepth = Number(((ent.boundingBox.maxY - ent.boundingBox.minY) * scale).toFixed(3));
+    if (columnWidth <= 0 || columnDepth <= 0) return;
+    const dimensionLabel = `${Math.round(columnWidth * 1000)}x${Math.round(columnDepth * 1000)}`;
     detectedElements.push({
       id: `COL-C${i + 1}`,
-      name: `RCC Column C${i + 1} (${Math.round(colSide * 1000)}x${Math.round(colSide * 1000)})`,
+      name: `RCC Column C${i + 1} (${dimensionLabel})`,
       category: 'Column',
       floorId,
       floorName,
       cadEntityId: ent.id,
       cadLayer: ent.layer,
       drawingId: drawing.id,
-      geometricLength: colSide,
-      geometricArea: arMeters || colSide * colSide,
-      perimeter: Number((colSide * 4).toFixed(2)),
-      siteWidth: colSide,
+      geometricLength: Math.max(columnWidth, columnDepth),
+      geometricArea: arMeters,
+      perimeter: Number((2 * (columnWidth + columnDepth)).toFixed(2)),
+      siteWidth: columnWidth,
       siteHeight: defaultFloorHeight,
-      siteThickness: colSide,
+      siteThickness: columnDepth,
       openingDeductions: 0,
-      remarks: `Auto-scanned RCC Column on grid ${ent.layer}`,
+      remarks: `Auto-scanned RCC column ${dimensionLabel} from DXF outline on layer ${ent.layer}`,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });

@@ -47,3 +47,19 @@ export async function verifyDxfOnServer(dxfString: string, fileName: string) {
     return null;
   }
 }
+
+export async function convertDwgToDxf(file: File): Promise<{ fileName: string; dxfString: string }> {
+  const response = await fetch('/api/cad/convert-dwg', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  const result = await response.json();
+  if (!response.ok || !result.success || typeof result.dxfString !== 'string') {
+    throw new Error(result.error || `DWG conversion failed (${response.status})`);
+  }
+  return { fileName: result.fileName, dxfString: result.dxfString };
+}

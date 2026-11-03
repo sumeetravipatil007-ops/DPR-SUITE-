@@ -139,7 +139,9 @@ export default function App() {
     });
   const completedCadElements = activeFloor?.elements
     .map((element) => ({ ...element, completedActivities: completedActivityByElement.get(element.id) || [] }))
-    .filter((element) => element.completedActivities.length > 0) || [];
+    .filter((element) =>
+      element.completedActivities.length > 0 && (!element.drawingId || element.drawingId === activeDrawing?.id)
+    ) || [];
   const selectedWallBoundaryId = selectedWallBoundary.length
     ? `wall:${selectedWallBoundary.map((entity) => entity.id).sort().join('|')}`
     : undefined;
@@ -148,7 +150,19 @@ export default function App() {
     : [];
   const wallBoundaryHighlights = currentProject?.dprRecords
     .filter((record) => record.floorId === activeFloor?.id && record.wallBoundaryEntityIds?.length)
-    .map((record) => ({ entityIds: record.wallBoundaryEntityIds!, status: record.status, activity: record.activity })) || [];
+    .filter((record) => {
+      const element = activeFloor?.elements.find((item) => item.id === record.elementId);
+      return !element?.drawingId || element.drawingId === activeDrawing?.id;
+    })
+    .map((record) => {
+      const element = activeFloor?.elements.find((item) => item.id === record.elementId);
+      return {
+        entityIds: record.wallBoundaryEntityIds!,
+        status: record.status,
+        activity: record.activity,
+        thickness: element?.siteWidth || element?.siteThickness,
+      };
+    }) || [];
 
   // Toggle Layer Visibility
   const handleToggleLayer = (layerName: string) => {

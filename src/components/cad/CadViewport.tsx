@@ -15,6 +15,7 @@ import {
   polylineLength,
 } from '../../utils/cadGeometry';
 import { getEffectiveModelBounds, getUnitScaleFactor } from '../../utils/cadParser';
+import { convertDwgToDxf } from '../../utils/api';
 import {
 
   Maximize2,
@@ -49,7 +50,7 @@ interface CadViewportProps {
   selectedEntity: CadEntity | null;
   selectedEntities?: CadEntity[];
   completedElements?: ConstructionElement[];
-  wallBoundaryHighlights?: { entityIds: string[]; status: DPRRecord['status']; activity: ConstructionActivityType }[];
+  wallBoundaryHighlights?: { entityIds: string[]; status: DPRRecord['status']; activity: ConstructionActivityType; thickness?: number }[];
   selectedWallBoundary?: CadEntity[];
   pendingTakeoff?: CadTakeoffDraft | null;
   onSelectEntity: (entity: CadEntity | null) => void;
@@ -92,6 +93,7 @@ const projectPointToWallLine = (
   let closest: { point: CadPoint; entityId: string; distance: number } | null = null;
 
   drawing.entities.forEach((entity) => {
+    if (!isWallLayer(entity.layer)) return;
     if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type) || !drawing.layers[entity.layer]?.visible) return;
     if (preferredEntityId && entity.id !== preferredEntityId) return;
 
@@ -125,8 +127,28 @@ const createWallFootprint = (start: CadPoint, end: CadPoint, thickness: number):
   ];
 };
 
+const createWallRectangle = (start: CadPoint, end: CadPoint, firstOffset: number, secondOffset: number): CadPoint[] => {
+  const length = distanceBetween(start, end);
+  if (!length) return [];
+  const normal = { x: -(end.y - start.y) / length, y: (end.x - start.x) / length };
+  const pointAtOffset = (point: CadPoint, offset: number) => ({
+    x: point.x + normal.x * offset,
+    y: point.y + normal.y * offset,
+  });
+  return [
+    pointAtOffset(start, firstOffset),
+    pointAtOffset(end, firstOffset),
+    pointAtOffset(end, secondOffset),
+    pointAtOffset(start, secondOffset),
+  ];
+};
+const isWallLayer = (layer: string): boolean =>
+  !/(door|window|furn|hatch|text)/i.test(layer) &&
+  /(^|[^a-z])(walls?|partition|masonry|brickwork|blockwork)([^a-z]|$)/i.test(layer);
+
 const getConnectedWallBoundary = (drawing: CadDrawingData, seed: CadEntity, pickedPoint: CadPoint): CadEntity[] => {
-  if (seed.type === 'LWPOLYLINE' || seed.type === 'POLYLINE') return [seed];
+  if (!isWallLayer(seed.layer)) return [];
+  if ((seed.type === 'LWPOLYLINE' || seed.type === 'POLYLINE') && seed.isClosed) return [seed];
   if (seed.type !== 'LINE' || !seed.startPoint || !seed.endPoint) return [seed];
 
   const tolerance = Math.max(0.001, Math.min(Math.hypot(drawing.bounds.width, drawing.bounds.height) * 1e-7, 0.01));
@@ -195,20 +217,140 @@ const getConnectedWallBoundary = (drawing: CadDrawingData, seed: CadEntity, pick
     }
   }
 
-  if (distances.has(seedEdge.endNode)) {
-    const boundary = new Map<string, CadEntity>([[seed.id, seed]]);
-    let node = seedEdge.endNode;
-    while (node !== seedEdge.startNode) {
-      const step = previous.get(node);
-      if (!step) break;
-      boundary.set(edges[step.edge].entity.id, edges[step.edge].entity);
-      node = step.node;
-    }
-    if (boundary.size > 1) return Array.from(boundary.values());
-  }
-
   const seedDx = seedEdge.end.x - seedEdge.start.x;
   const seedDy = seedEdge.end.y - seedEdge.start.y;
+  const maxFaceOffset = Math.min(Math.max(0.5, seedEdge.length * 0.08), 0.5 / getUnitScaleFactor(drawing.units));
+  const offsetBand = Math.max(tolerance * 10, maxFaceOffset * 0.04);
+  const parallelGroups = new Map<number, { offset: number; intervals: [number, number][]; faceRanges: [number, number][]; edgeIndices: number[] }>();
+
+  edges.forEach((edge, index) => {
+    if (index === seedIndex) return;
+    const dx = edge.end.x - edge.start.x;
+    const dy = edge.end.y - edge.start.y;
+    if (Math.abs(seedDx * dy - seedDy * dx) / (seedEdge.length * edge.length) > 0.025) return;
+    const midpoint = { x: (edge.start.x + edge.end.x) / 2, y: (edge.start.y + edge.end.y) / 2 };
+    const signedOffset = (seedDx * (midpoint.y - seedEdge.start.y) - seedDy * (midpoint.x - seedEdge.start.x)) / seedEdge.length;
+    if (Math.abs(signedOffset) <= tolerance * 10 || Math.abs(signedOffset) > maxFaceOffset) return;
+
+    const projections = [edge.start, edge.end].map((point) =>
+      ((point.x - seedEdge.start.x) * seedDx + (point.y - seedEdge.start.y) * seedDy) / seedEdge.length
+    );
+    const faceRange: [number, number] = [Math.min(...projections), Math.max(...projections)];
+    const intervalStart = Math.max(0, Math.min(...projections));
+    const intervalEnd = Math.min(seedEdge.length, Math.max(...projections));
+    if (intervalEnd - intervalStart < Math.min(seedEdge.length * 0.15, 0.05 / getUnitScaleFactor(drawing.units))) return;
+
+    const offsetKey = Math.round(signedOffset / offsetBand);
+    const group = parallelGroups.get(offsetKey) || { offset: signedOffset, intervals: [], faceRanges: [], edgeIndices: [] };
+    group.intervals.push([intervalStart, intervalEnd]);
+    group.faceRanges.push(faceRange);
+    group.edgeIndices.push(index);
+    parallelGroups.set(offsetKey, group);
+  });
+
+  const scoredFaces = Array.from(parallelGroups.values()).map((group) => {
+    const intervals = group.intervals.sort((a, b) => a[0] - b[0]);
+    let covered = 0;
+    let rangeStart: number | undefined;
+    let rangeEnd: number | undefined;
+    intervals.forEach(([start, end]) => {
+      if (rangeStart === undefined || rangeEnd === undefined) {
+        rangeStart = start;
+        rangeEnd = end;
+      } else if (start > rangeEnd) {
+        covered += rangeEnd - rangeStart;
+        rangeStart = start;
+        rangeEnd = end;
+      } else {
+        rangeEnd = Math.max(rangeEnd, end);
+      }
+    });
+    if (rangeStart !== undefined && rangeEnd !== undefined) covered += rangeEnd - rangeStart;
+    return { ...group, coverage: covered / seedEdge.length };
+  }).filter((group) => group.coverage >= 0.55)
+    .sort((a, b) =>
+      Math.abs(Math.abs(a.offset) - 0.23 / getUnitScaleFactor(drawing.units)) -
+        Math.abs(Math.abs(b.offset) - 0.23 / getUnitScaleFactor(drawing.units)) ||
+      b.coverage - a.coverage
+    );
+
+  const expectedThickness = 0.23 / getUnitScaleFactor(drawing.units);
+  const availableFaces = [
+    { offset: 0, edgeIndices: [], faceRanges: [[0, seedEdge.length] as [number, number]], coverage: 1 },
+    ...scoredFaces,
+  ];
+  const facePair = availableFaces.flatMap((first, index) => availableFaces.slice(index + 1).map((second) => ({
+    first,
+    second,
+    width: Math.abs(first.offset - second.offset),
+  }))).filter(({ width }) => width >= 0.08 / getUnitScaleFactor(drawing.units) && width <= 0.5 / getUnitScaleFactor(drawing.units))
+    .sort((a, b) =>
+      Math.abs(a.width - expectedThickness) - Math.abs(b.width - expectedThickness) ||
+      Math.min(b.first.coverage, b.second.coverage) - Math.min(a.first.coverage, a.second.coverage)
+    )[0];
+  const selectedFaces = facePair ? [facePair.first, facePair.second] : scoredFaces.slice(0, 1);
+  if (selectedFaces.length) {
+    const boundary = new Map<string, CadEntity>([[seed.id, seed]]);
+    selectedFaces.forEach((face) => face.edgeIndices.forEach((index) => boundary.set(edges[index].entity.id, edges[index].entity)));
+    const faceOffsets = selectedFaces.map((face) => face.offset);
+    const faceStart = Math.min(...selectedFaces.flatMap((face) => face.faceRanges.map(([start]) => start)));
+    const faceEnd = Math.max(...selectedFaces.flatMap((face) => face.faceRanges.map(([, end]) => end)));
+    edges.forEach((edge) => {
+      if (boundary.has(edge.entity.id)) return;
+      const dx = edge.end.x - edge.start.x;
+      const dy = edge.end.y - edge.start.y;
+      if (Math.abs(seedDx * dy - seedDy * dx) / (seedEdge.length * edge.length) > 0.025) return;
+      const midpoint = { x: (edge.start.x + edge.end.x) / 2, y: (edge.start.y + edge.end.y) / 2 };
+      const signedOffset = (seedDx * (midpoint.y - seedEdge.start.y) - seedDy * (midpoint.x - seedEdge.start.x)) / seedEdge.length;
+      if (!faceOffsets.some((offset) => Math.abs(signedOffset - offset) <= offsetBand * 0.75)) return;
+      const projections = [edge.start, edge.end].map((point) =>
+        ((point.x - seedEdge.start.x) * seedDx + (point.y - seedEdge.start.y) * seedDy) / seedEdge.length
+      );
+      const overlap = Math.min(faceEnd, Math.max(...projections)) - Math.max(faceStart, Math.min(...projections));
+      if (overlap > tolerance * 10) boundary.set(edge.entity.id, edge.entity);
+    });
+    const collinearTolerance = Math.max(tolerance * 10, offsetBand * 0.5);
+    edges.forEach((edge) => {
+      if (boundary.has(edge.entity.id)) return;
+      const dx = edge.end.x - edge.start.x;
+      const dy = edge.end.y - edge.start.y;
+      if (Math.abs(seedDx * dy - seedDy * dx) / (seedEdge.length * edge.length) > 0.015) return;
+      const midpoint = { x: (edge.start.x + edge.end.x) / 2, y: (edge.start.y + edge.end.y) / 2 };
+      const signedOffset = (seedDx * (midpoint.y - seedEdge.start.y) - seedDy * (midpoint.x - seedEdge.start.x)) / seedEdge.length;
+      if (Math.abs(signedOffset) > collinearTolerance) return;
+      const projections = [edge.start, edge.end].map((point) =>
+        ((point.x - seedEdge.start.x) * seedDx + (point.y - seedEdge.start.y) * seedDy) / seedEdge.length
+      );
+      const overlap = Math.min(faceEnd, Math.max(...projections)) - Math.max(faceStart, Math.min(...projections));
+      if (overlap > tolerance * 10) boundary.set(edge.entity.id, edge.entity);
+    });
+
+    const pointAt = (station: number, offset: number) => ({
+      x: seedEdge.start.x + (seedDx / seedEdge.length) * station - (seedDy / seedEdge.length) * offset,
+      y: seedEdge.start.y + (seedDy / seedEdge.length) * station + (seedDx / seedEdge.length) * offset,
+    });
+    const lowOffset = Math.min(...faceOffsets);
+    const highOffset = Math.max(...faceOffsets);
+    const endTolerance = Math.max(tolerance * 10, (highOffset - lowOffset) * 0.25);
+    edges.forEach((edge, index) => {
+      if (boundary.has(edge.entity.id)) return;
+      const dx = edge.end.x - edge.start.x;
+      const dy = edge.end.y - edge.start.y;
+      if (Math.abs(seedDx * dy - seedDy * dx) / (seedEdge.length * edge.length) < 0.85) return;
+      if (edge.length > (highOffset - lowOffset) * 2.5 + endTolerance) return;
+      const joinsAtWallEnd = [faceStart, faceEnd].some((station) => {
+        const facePoints = [pointAt(station, lowOffset), pointAt(station, highOffset)];
+        const endpoints = [edge.start, edge.end];
+        return facePoints.every((facePoint) =>
+          endpoints.some((point) => distanceBetween(point, facePoint) <= endTolerance)
+        );
+      });
+      if (joinsAtWallEnd) boundary.set(edge.entity.id, edge.entity);
+    });
+
+    return Array.from(boundary.values());
+  }
+
   const connected = new Set<number>([seedIndex]);
   const chainQueue = [seedIndex];
   while (chainQueue.length) {
@@ -227,15 +369,27 @@ const getConnectedWallBoundary = (drawing: CadDrawingData, seed: CadEntity, pick
   return Array.from(new Map(Array.from(connected, (index) => [edges[index].entity.id, edges[index].entity])).values());
 };
 
-const estimateNearbyWallThickness = (drawing: CadDrawingData, start: CadPoint, end: CadPoint): number => {
+const findNearestParallelWallOffset = (
+  drawing: CadDrawingData,
+  start: CadPoint,
+  end: CadPoint,
+  wallLayer?: string,
+  candidateEntityIds?: Set<string>
+): number => {
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const length = Math.hypot(dx, dy);
-  if (!length) return 0;
-  const offsets = new Map<number, number>();
-  const maxSearchDistance = Math.max(2, length * 0.15);
+  if (!length || !wallLayer || !isWallLayer(wallLayer)) return 0;
+  const unitFactor = getUnitScaleFactor(drawing.units);
+  const maxSearchDistance = Math.max(0.2 / unitFactor, Math.min(length * 0.15, 0.5 / unitFactor));
+  const offsetBand = Math.max(0.001 / unitFactor, 0.001);
+  const minimumOffset = Math.max(0.001 / unitFactor, length * 0.005);
+  const parallelFaces = new Map<number, { offset: number; intervals: [number, number][] }>();
 
   drawing.entities.forEach((entity) => {
+    if (entity.layer !== wallLayer || !drawing.layers[entity.layer]?.visible) return;
+    if (candidateEntityIds && !candidateEntityIds.has(entity.id)) return;
+    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type)) return;
     entitySegments(entity).forEach(([a, b]) => {
       const sx = b.x - a.x;
       const sy = b.y - a.y;
@@ -243,19 +397,144 @@ const estimateNearbyWallThickness = (drawing: CadDrawingData, start: CadPoint, e
       if (!segmentLength || Math.abs((dx * sy - dy * sx) / (length * segmentLength)) > 0.025) return;
       const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
       const signedOffset = (dx * (midpoint.y - start.y) - dy * (midpoint.x - start.x)) / length;
-      const along = ((midpoint.x - start.x) * dx + (midpoint.y - start.y) * dy) / length;
-      if (Math.abs(signedOffset) < Math.max(0.01, length * 0.005) || Math.abs(signedOffset) > maxSearchDistance) return;
-      if (along < -segmentLength * 0.25 || along > length + segmentLength * 0.25) return;
-      const side = Math.sign(signedOffset);
-      const previous = offsets.get(side);
-      if (previous === undefined || Math.abs(signedOffset) < Math.abs(previous)) offsets.set(side, signedOffset);
+      if (Math.abs(signedOffset) < minimumOffset || Math.abs(signedOffset) > maxSearchDistance) return;
+      const projections = [a, b].map((point) =>
+        ((point.x - start.x) * dx + (point.y - start.y) * dy) / length
+      );
+      const intervalStart = Math.max(0, Math.min(...projections));
+      const intervalEnd = Math.min(length, Math.max(...projections));
+      if (intervalEnd <= intervalStart) return;
+
+      const offsetKey = Math.round(signedOffset / offsetBand);
+      const face = parallelFaces.get(offsetKey) || { offset: signedOffset, intervals: [] };
+      face.intervals.push([intervalStart, intervalEnd]);
+      parallelFaces.set(offsetKey, face);
     });
   });
 
-  const positive = offsets.get(1);
-  const negative = offsets.get(-1);
-  if (positive !== undefined && negative !== undefined) return Math.abs(positive) + Math.abs(negative);
-  return Math.abs(positive ?? negative ?? 0);
+  const nearestFace = Array.from(parallelFaces.values())
+    .map((face) => {
+      const intervals = face.intervals.sort((a, b) => a[0] - b[0]);
+      let covered = 0;
+      let rangeStart: number | undefined;
+      let rangeEnd: number | undefined;
+      intervals.forEach(([intervalStart, intervalEnd]) => {
+        if (rangeStart === undefined || rangeEnd === undefined) {
+          rangeStart = intervalStart;
+          rangeEnd = intervalEnd;
+        } else if (intervalStart > rangeEnd) {
+          covered += rangeEnd - rangeStart;
+          rangeStart = intervalStart;
+          rangeEnd = intervalEnd;
+        } else {
+          rangeEnd = Math.max(rangeEnd, intervalEnd);
+        }
+      });
+      if (rangeStart !== undefined && rangeEnd !== undefined) covered += rangeEnd - rangeStart;
+      return { ...face, coverage: covered / length };
+    })
+    .filter((face) => face.coverage >= 0.55)
+    .sort((a, b) =>
+      Math.abs(Math.abs(a.offset) - 0.23 / unitFactor) - Math.abs(Math.abs(b.offset) - 0.23 / unitFactor) ||
+      b.coverage - a.coverage
+    )[0];
+
+  return nearestFace?.offset || 0;
+};
+
+const getWallBoundaryFootprint = (drawing: CadDrawingData, entityIds: Set<string>, fallbackThickness = 0.23): CadPoint[] => {
+  const boundaryEntities = drawing.entities.filter((entity) => entityIds.has(entity.id));
+  const baseline = boundaryEntities
+    .filter((entity) => drawing.layers[entity.layer]?.visible && isWallLayer(entity.layer))
+    .flatMap((entity) => entitySegments(entity).map(([start, end]) => ({ entity, start, end, length: distanceBetween(start, end) })))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!baseline?.length) return [];
+
+  const unitFactor = getUnitScaleFactor(drawing.units);
+  const axis = {
+    x: (baseline.end.x - baseline.start.x) / baseline.length,
+    y: (baseline.end.y - baseline.start.y) / baseline.length,
+  };
+  const normal = { x: -axis.y, y: axis.x };
+  const offsetBand = Math.max(0.001 / unitFactor, 0.001);
+  const faceGroups = new Map<number, { offset: number; intervals: [number, number][] }>();
+
+  boundaryEntities.forEach((entity) => {
+    if (entity.layer !== baseline.entity.layer || !drawing.layers[entity.layer]?.visible) return;
+    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type)) return;
+    entitySegments(entity).forEach(([start, end]) => {
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const length = distanceBetween(start, end);
+      if (!length || Math.abs(axis.x * dy - axis.y * dx) / length > 0.025) return;
+      const midpoint = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+      const offset = (midpoint.x - baseline.start.x) * normal.x + (midpoint.y - baseline.start.y) * normal.y;
+      const stations = [start, end].map((point) =>
+        (point.x - baseline.start.x) * axis.x + (point.y - baseline.start.y) * axis.y
+      );
+      const key = Math.round(offset / offsetBand);
+      const group = faceGroups.get(key) || { offset, intervals: [] };
+      group.intervals.push([Math.min(...stations), Math.max(...stations)]);
+      faceGroups.set(key, group);
+    });
+  });
+
+  const faces = Array.from(faceGroups.values()).map((group) => {
+    const intervals = group.intervals.sort((a, b) => a[0] - b[0]);
+    let covered = 0;
+    let rangeStart: number | undefined;
+    let rangeEnd: number | undefined;
+    intervals.forEach(([start, end]) => {
+      if (rangeStart === undefined || rangeEnd === undefined) {
+        rangeStart = start;
+        rangeEnd = end;
+      } else if (start > rangeEnd) {
+        covered += rangeEnd - rangeStart;
+        rangeStart = start;
+        rangeEnd = end;
+      } else {
+        rangeEnd = Math.max(rangeEnd, end);
+      }
+    });
+    if (rangeStart !== undefined && rangeEnd !== undefined) covered += rangeEnd - rangeStart;
+    return {
+      ...group,
+      coverage: covered / baseline.length,
+      start: Math.min(...group.intervals.map(([start]) => start)),
+      end: Math.max(...group.intervals.map(([, end]) => end)),
+    };
+  }).filter((face) => face.coverage >= 0.55);
+
+  const expectedThickness = 0.23 / unitFactor;
+  const facePairs = faces.flatMap((first, index) => faces.slice(index + 1).map((second) => ({
+    first,
+    second,
+    width: Math.abs(first.offset - second.offset),
+    score: Math.abs(Math.abs(first.offset - second.offset) - expectedThickness) +
+      (1 - Math.min(first.coverage, second.coverage)) * expectedThickness * 0.25,
+  }))).filter(({ width }) => width >= 0.08 / unitFactor && width <= 0.5 / unitFactor)
+    .sort((a, b) => a.score - b.score)[0];
+
+  const fallbackFace = faces.sort((a, b) => Math.abs(a.offset) - Math.abs(b.offset))[0];
+  const firstOffset = facePairs?.first.offset ?? fallbackFace?.offset ?? 0;
+  const secondOffset = facePairs?.second.offset ?? firstOffset + fallbackThickness / unitFactor;
+  const startStation = facePairs
+    ? Math.min(facePairs.first.start, facePairs.second.start)
+    : fallbackFace?.start ?? 0;
+  const endStation = facePairs
+    ? Math.max(facePairs.first.end, facePairs.second.end)
+    : fallbackFace?.end ?? baseline.length;
+  const pointAt = (station: number, offset: number): CadPoint => ({
+    x: baseline.start.x + axis.x * station + normal.x * offset,
+    y: baseline.start.y + axis.y * station + normal.y * offset,
+  });
+
+  return [
+    pointAt(startStation, firstOffset),
+    pointAt(endStation, firstOffset),
+    pointAt(endStation, secondOffset),
+    pointAt(startStation, secondOffset),
+  ];
 };
 
 export const CadViewport: React.FC<CadViewportProps> = ({
@@ -297,6 +576,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   const [pendingTakeoffMode, setPendingTakeoffMode] = useState<'wall_takeoff' | 'area_takeoff' | null>(null);
   const [activeActivityLayer, setActiveActivityLayer] = useState<ConstructionActivityType>('Brickwork');
   const [hoverEntity, setHoverEntity] = useState<CadEntity | null>(null);
+  const [wallSelectionMessage, setWallSelectionMessage] = useState<string | null>(null);
   const [cursorPos, setCursorPos] = useState<CadPoint>({ x: 0, y: 0 });
   const [snapPoint, setSnapPoint] = useState<CadPoint | null>(null);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
@@ -439,13 +719,14 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
   // Hit-testing single entity
   const getEntityAt = useCallback(
-    (worldP: CadPoint): CadEntity | null => {
+    (worldP: CadPoint, isEligible: (entity: CadEntity) => boolean = () => true): CadEntity | null => {
       if (!drawing) return null;
       const threshold = 10 / scale;
 
       for (let i = drawing.entities.length - 1; i >= 0; i--) {
         const ent = drawing.entities[i];
         if (!drawing.layers[ent.layer]?.visible) continue;
+        if (!isEligible(ent)) continue;
 
         if (ent.type === 'LINE' && ent.startPoint && ent.endPoint) {
           const dist = pointToSegmentDistance(worldP, ent.startPoint, ent.endPoint);
@@ -585,6 +866,8 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         completedFootprints.push(element.cadHighlightGeometry);
         return;
       }
+
+      if (element.category === 'Wall' && element.cadBoundaryEntityIds?.length) return;
 
       if (element.category === 'Wall' && element.cadEntityId) {
         const sourceEntity = drawing.entities.find((entity) => entity.id === element.cadEntityId);
@@ -820,7 +1103,57 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       ctx.restore();
     });
 
-    const drawBoundaryOverlay = (entityIds: Set<string>, color: string, lineWidth: number) => {
+    const drawHatchedPolygon = (
+      points: { x: number; y: number }[],
+      fillColor: string,
+      hatchColor: string,
+      outlineColor: string,
+      lineWidth: number
+    ) => {
+      if (points.length < 3) return;
+      const minX = Math.min(...points.map((point) => point.x));
+      const minY = Math.min(...points.map((point) => point.y));
+      const maxX = Math.max(...points.map((point) => point.x));
+      const maxY = Math.max(...points.map((point) => point.y));
+
+      ctx.save();
+      ctx.beginPath();
+      points.forEach((point, index) => index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y));
+      ctx.closePath();
+      ctx.fillStyle = fillColor;
+      ctx.fill();
+      ctx.clip();
+
+      ctx.beginPath();
+      const hatchSpacing = 9;
+      for (let x = minX - (maxY - minY); x <= maxX; x += hatchSpacing) {
+        ctx.moveTo(x, maxY);
+        ctx.lineTo(x + (maxY - minY), minY);
+      }
+      ctx.strokeStyle = hatchColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      points.forEach((point, index) => index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y));
+      ctx.closePath();
+      ctx.strokeStyle = outlineColor;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const drawBoundaryOverlay = (entityIds: Set<string>, color: string, lineWidth: number, fillColor?: string, fallbackThickness?: number) => {
+      if (fillColor) {
+        const footprint = getWallBoundaryFootprint(drawing, entityIds, fallbackThickness);
+        if (footprint.length) {
+          drawHatchedPolygon(footprint.map((point) => worldToScreen(point, height)), fillColor, color, color, lineWidth);
+          return;
+        }
+      }
+
       drawing.entities.forEach((entity) => {
         if (!entityIds.has(entity.id) || !drawing.layers[entity.layer]?.visible) return;
         ctx.save();
@@ -847,18 +1180,17 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       });
     };
 
-    const inProgressWallIds = new Set<string>();
-    const completedWallIds = new Set<string>();
-    wallBoundaryHighlights.filter((highlight) => highlight.activity === activeActivityLayer).forEach(({ entityIds, status }) => {
-      if (status === 'In Progress') entityIds.forEach((id) => inProgressWallIds.add(id));
-      if (status === 'Completed' || status === 'Verified') entityIds.forEach((id) => completedWallIds.add(id));
+    wallBoundaryHighlights.filter((highlight) => highlight.activity === activeActivityLayer).forEach(({ entityIds, status, thickness }) => {
+      const ids = new Set(entityIds);
+      if (status === 'Not Started') drawBoundaryOverlay(ids, '#60a5fa', 3, 'rgba(96, 165, 250, 0.22)', thickness);
+      if (status === 'In Progress') drawBoundaryOverlay(ids, '#f59e0b', 3, 'rgba(245, 158, 11, 0.22)', thickness);
+      if (status === 'Completed' || status === 'Verified') drawBoundaryOverlay(ids, '#22c55e', 3.2, 'rgba(34, 197, 94, 0.22)', thickness);
     });
-    drawBoundaryOverlay(inProgressWallIds, '#f59e0b', 3);
-    drawBoundaryOverlay(completedWallIds, '#4ade80', 3.2);
     drawBoundaryOverlay(
       new Set(selectedWallBoundary.map((entity) => entity.id).filter((id) => !savedWallStatusByEntity.has(id))),
       '#22d3ee',
-      3.5
+      3.5,
+      'rgba(34, 211, 238, 0.18)'
     );
 
     if (takeoffPoints.length >= 2) {
@@ -874,16 +1206,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         { x: end.x - normal.x * half, y: end.y - normal.y * half },
         { x: start.x - normal.x * half, y: start.y - normal.y * half },
       ].map((point) => worldToScreen(point, height));
-      ctx.save();
-      ctx.beginPath();
-      corners.forEach((point, index) => index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y));
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
-      ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 2;
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+      drawHatchedPolygon(corners, 'rgba(34, 211, 238, 0.24)', 'rgba(103, 232, 249, 0.78)', '#22d3ee', 2);
     }
 
     if (takeoffPoints.length >= 3) {
@@ -1190,17 +1513,13 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         } else if (drawing) {
           const start = takeoffPoints[0];
           const measuredLength = distanceBetween(start, wallPoint);
-          const thickness = estimateNearbyWallThickness(drawing, start, wallPoint);
           const unitFactor = getUnitScaleFactor(currentUnit);
           const hit = drawing.entities.find((entity) => entity.id === (wallTakeoffEntityId || wallPick?.entityId)) || getEntityAt(start);
-          const wallNormal = { x: -(wallPoint.y - start.y) / measuredLength, y: (wallPoint.x - start.x) / measuredLength };
-          const halfThickness = (thickness || 0.23 / unitFactor) / 2;
-          const highlightGeometry = [
-            { x: start.x + wallNormal.x * halfThickness, y: start.y + wallNormal.y * halfThickness },
-            { x: wallPoint.x + wallNormal.x * halfThickness, y: wallPoint.y + wallNormal.y * halfThickness },
-            { x: wallPoint.x - wallNormal.x * halfThickness, y: wallPoint.y - wallNormal.y * halfThickness },
-            { x: start.x - wallNormal.x * halfThickness, y: start.y - wallNormal.y * halfThickness },
-          ];
+          const wallOffset = findNearestParallelWallOffset(drawing, start, wallPoint, hit?.layer);
+          const thickness = Math.abs(wallOffset);
+          const estimatedThickness = Number((thickness * unitFactor).toFixed(4));
+          const footprintOffset = wallOffset || 0.23 / unitFactor;
+          const highlightGeometry = createWallRectangle(start, wallPoint, 0, footprintOffset);
           setTakeoffPoints([start, wallPoint]);
           setWallThicknessEstimate(thickness);
           setActiveTool('select');
@@ -1211,8 +1530,8 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             cadEntityId: wallTakeoffEntityId || wallPick?.entityId || hit?.id,
             length: measuredLength * unitFactor,
             area: 0,
-            perimeter: measuredLength * 2 * unitFactor,
-            estimatedThickness: thickness * unitFactor,
+            perimeter: (measuredLength + (thickness || 0.23 / unitFactor)) * 2 * unitFactor,
+            estimatedThickness,
             cadLayer: hit?.layer || 'CAD',
           });
           setTakeoffPoints([]);
@@ -1232,6 +1551,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           setTakeoffPoints((points) => [...points, worldP]);
         }
       } else if (activeTool === 'select') {
+        setWallSelectionMessage(null);
         onSelectWallBoundary?.([]);
         const hit = getEntityAt(worldP);
         if (hit) {
@@ -1244,12 +1564,22 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           onSelectEntity(null);
         }
       } else if (activeTool === 'wall_select') {
-        const hit = getEntityAt(worldP);
+        const hit = getEntityAt(worldP, (entity) =>
+          isWallLayer(entity.layer) && ['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type)
+        );
         if (hit && drawing && ['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(hit.type)) {
           const boundary = getConnectedWallBoundary(drawing, hit, worldP);
-          onSelectWallBoundary?.(boundary);
-          onSelectEntity(hit);
+          if (boundary.length) {
+            setWallSelectionMessage(null);
+            onSelectWallBoundary?.(boundary);
+            onSelectEntity(hit);
+          } else {
+            setWallSelectionMessage(`Layer "${hit.layer}" is not identified as a wall layer.`);
+            onSelectWallBoundary?.([]);
+            onSelectEntity(null);
+          }
         } else {
+          setWallSelectionMessage('Select a LINE or polyline on a wall layer.');
           onSelectWallBoundary?.([]);
           onSelectEntity(null);
         }
@@ -1397,8 +1727,21 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const loadDxf = async (content: string, fileName: string) => {
+      try {
+        const { parseDxfString } = await import('../../utils/cadParser');
+        const parsed = parseDxfString(content, fileName, currentUnit);
+        onUpdateDrawing(parsed);
+        setTimeout(() => handleFitExtents(), 50);
+      } catch (error: any) {
+        alert(`Error reading DXF: ${error.message || 'Invalid format'}`);
+      }
+    };
+
     if (file.name.toLowerCase().endsWith('.dwg')) {
-      onOpenDwgGuide();
+      convertDwgToDxf(file)
+        .then(({ dxfString, fileName }) => loadDxf(dxfString, fileName))
+        .catch((error: Error) => alert(`DWG conversion failed: ${error.message}`));
       e.target.value = '';
       return;
     }
@@ -1406,19 +1749,8 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     if (file.name.toLowerCase().endsWith('.dxf')) {
       const reader = new FileReader();
       reader.onload = (event) => {
-        try {
-          const content = event.target?.result as string;
-          import('../../utils/cadParser').then(({ parseDxfString }) => {
-            const parsed = parseDxfString(content, file.name, currentUnit);
-            onUpdateDrawing(parsed);
-            // Immediately center newly uploaded drawing in viewport
-            setTimeout(() => {
-              handleFitExtents();
-            }, 50);
-          });
-        } catch (err: any) {
-          alert(`Error reading DXF: ${err.message || 'Invalid format'}`);
-        }
+        const content = event.target?.result as string;
+        void loadDxf(content, file.name);
       };
       reader.readAsText(file);
       e.target.value = '';
@@ -1435,6 +1767,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           <button
             onClick={() => {
               setActiveTool('select');
+              setWallSelectionMessage(null);
               setDistancePoints([]);
               setAreaPoints([]);
               onSelectWallBoundary?.([]);
@@ -1453,6 +1786,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             type="button"
             onClick={() => {
               setActiveTool('wall_select');
+              setWallSelectionMessage(null);
               setDistancePoints([]);
               setAreaPoints([]);
               setTakeoffPoints([]);
@@ -1462,21 +1796,6 @@ export const CadViewport: React.FC<CadViewportProps> = ({
             className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] transition-colors ${activeTool === 'wall_select' ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300' : 'border-transparent text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200'}`}
           >
             <Layers className="h-3.5 w-3.5" />
-            Wall Boundary
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTool('wall_select');
-              setDistancePoints([]);
-              setAreaPoints([]);
-              setTakeoffPoints([]);
-              onSelectEntity(null);
-            }}
-            title="Select a complete wall made from connected entities"
-            className={`px-2 py-1.5 rounded-md border text-[11px] transition-colors ${activeTool === 'wall_select' ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'border-transparent text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200'}`}
-          >
             Wall Boundary
           </button>
 
@@ -1889,6 +2208,12 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         onDoubleClick={handleDoubleClick}
       >
         <canvas ref={canvasRef} className="absolute inset-0 block w-full h-full" />
+
+        {wallSelectionMessage && activeTool === 'wall_select' && (
+          <div role="status" className="absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded border border-amber-500/40 bg-neutral-900/95 px-3 py-2 text-xs text-amber-200 shadow-lg">
+            {wallSelectionMessage}
+          </div>
+        )}
 
         {pendingTakeoffMode && (
           <div

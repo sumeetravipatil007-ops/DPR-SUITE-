@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { CadEntity, DrawingUnit } from '../../types/cad';
 import { ConstructionElement, ElementCategory } from '../../types/project';
+import { inferCadElementCategory } from '../../utils/cadClassification';
 import { Layers, Ruler, Tag, X, Check } from 'lucide-react';
 
 interface ElementClassificationModalProps {
@@ -60,29 +61,18 @@ export const ElementClassificationModal: React.FC<ElementClassificationModalProp
     }
 
     if (entity) {
-      const layerLower = (entity.layer || '').toLowerCase();
-      let detectedCat: ElementCategory = 'Wall';
-      let idPrefix = 'WAL';
-
-      if (layerLower.includes('col')) {
-        detectedCat = 'Column';
-        idPrefix = 'COL';
-      } else if (layerLower.includes('beam')) {
-        detectedCat = 'Beam';
-        idPrefix = 'BM';
-      } else if (layerLower.includes('slab')) {
-        detectedCat = 'Slab';
-        idPrefix = 'SLB';
-      } else if (layerLower.includes('door')) {
-        detectedCat = 'Door';
-        idPrefix = 'DOR';
-      } else if (layerLower.includes('win')) {
-        detectedCat = 'Window';
-        idPrefix = 'WIN';
-      } else if (layerLower.includes('open')) {
-        detectedCat = 'Opening';
-        idPrefix = 'OPN';
-      }
+      const detectedCat: ElementCategory = inferCadElementCategory(entity.layer) || 'Other';
+      const idPrefixes: Record<ElementCategory, string> = {
+        Wall: 'WAL',
+        Column: 'COL',
+        Beam: 'BM',
+        Slab: 'SLB',
+        Door: 'DOR',
+        Window: 'WIN',
+        Opening: 'OPN',
+        Other: 'ELM',
+      };
+      const idPrefix = idPrefixes[detectedCat];
 
       setCategory(detectedCat);
 

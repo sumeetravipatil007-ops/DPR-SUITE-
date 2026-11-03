@@ -347,11 +347,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
                   <th className="py-2 px-3 w-12 text-center">Sl.</th>
                   <th className="py-2 px-3">Date</th>
                   <th className="py-2 px-3">Floor</th>
-                  <th className="py-2 px-3">Element</th>
                   <th className="py-2 px-3">Activity</th>
                   <th className="py-2 px-3 text-right">Quantity</th>
                   <th className="py-2 px-2 text-center">Unit</th>
-                  <th className="py-2 px-3">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-800/60">
@@ -360,13 +358,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
                     <td className="py-2 px-3 text-center text-neutral-500 tabular-nums">{i + 1}</td>
                     <td className="py-2 px-3 text-neutral-300 font-sans">{r.date}</td>
                     <td className="py-2 px-3 text-neutral-300 font-sans">{r.floorName}</td>
-                    <td className="py-2 px-3 font-semibold text-cyan-400">{r.elementId}</td>
                     <td className="py-2 px-3 text-neutral-200 font-sans">{r.activity}</td>
                     <td className="py-2 px-3 text-right font-bold text-amber-400 tabular-nums">
                       {r.quantity.toFixed(2)}
                     </td>
                     <td className="py-2 px-2 text-center text-neutral-400">{r.unit}</td>
-                    <td className="py-2 px-3 text-neutral-300 font-sans">{r.status}</td>
                   </tr>
                 ))}
               </tbody>
