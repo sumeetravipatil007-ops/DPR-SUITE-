@@ -145,12 +145,44 @@ async function startServer() {
     }
   });
 
+  function findOdaConverter(): string | null {
+    if (process.env.ODA_FILE_CONVERTER_PATH && fs.existsSync(process.env.ODA_FILE_CONVERTER_PATH)) {
+      return process.env.ODA_FILE_CONVERTER_PATH;
+    }
+    const searchRoots = [
+      'C:\\Program Files\\ODA',
+      'C:\\Program Files (x86)\\ODA',
+      'C:\\ODA',
+      '/usr/bin',
+      '/usr/local/bin',
+      '/opt/ODAFileConverter',
+    ];
+    for (const root of searchRoots) {
+      if (!fs.existsSync(root)) continue;
+      try {
+        const entries = fs.readdirSync(root, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            const exePath = path.join(root, entry.name, 'ODAFileConverter.exe');
+            if (fs.existsSync(exePath)) return exePath;
+          } else if (entry.name.toLowerCase().startsWith('odafileconverter')) {
+            const directPath = path.join(root, entry.name);
+            if (fs.existsSync(directPath)) return directPath;
+          }
+        }
+      } catch {
+        // ignore read permission errors
+      }
+    }
+    return null;
+  }
+
   app.post('/api/cad/convert-dwg', express.raw({ type: 'application/octet-stream', limit: '100mb' }), async (req: Request, res: Response) => {
-    const converterPath = process.env.ODA_FILE_CONVERTER_PATH;
+    const converterPath = findOdaConverter();
     if (!converterPath) {
       return res.status(503).json({
         success: false,
-        error: 'DWG conversion is not configured. Set ODA_FILE_CONVERTER_PATH to the ODA File Converter executable.',
+        error: 'ODA File Converter was not found. Please install ODA File Converter from https://www.opendesign.com/guestfiles/oda_file_converter or set ODA_FILE_CONVERTER_PATH.',
       });
     }
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) {

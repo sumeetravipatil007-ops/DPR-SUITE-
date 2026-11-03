@@ -58,7 +58,22 @@ import {
   Calculator,
   CornerDownRight,
   Activity,
+  Camera,
+  Mic,
+  Flag,
+  PenTool,
+  MessageSquare,
+  Cloud,
+  Settings,
+  Share2,
+  FileDown,
+  FileUp,
+  Image,
+  Layout,
+  Trash2,
 } from 'lucide-react';
+import { CadMarkup, CadMarkupType } from '../../types/cadMarkup';
+import { drawCadMarkup, exportMarkupsToJson, importMarkupsFromJson } from '../../utils/cadMarkupHelpers';
 
 export type CadTheme = 'dark' | 'blueprint' | 'paper';
 
@@ -656,6 +671,29 @@ export const CadViewport: React.FC<CadViewportProps> = ({
   // Rich Entity Properties Modal/Drawer
   const [isPropertiesOpen, setIsPropertiesOpen] = useState<boolean>(false);
   const [copiedProperty, setCopiedProperty] = useState<string | null>(null);
+
+  // Markups State (Kept completely separate from the CAD drawing geometry)
+  const [markups, setMarkups] = useState<CadMarkup[]>([]);
+  const [activeMarkupTool, setActiveMarkupTool] = useState<CadMarkupType | null>(null);
+  const [markupDraftPoints, setMarkupDraftPoints] = useState<CadPoint[]>([]);
+  const [markupColor, setMarkupColor] = useState<string>('#ef4444');
+  const [selectedMarkup, setSelectedMarkup] = useState<CadMarkup | null>(null);
+  const [pendingMarkupLocation, setPendingMarkupLocation] = useState<CadPoint | null>(null);
+  const [textInputDialog, setTextInputDialog] = useState<{
+    open: boolean;
+    title: string;
+    placeholder: string;
+    value: string;
+    onConfirm: (val: string) => void;
+  } | null>(null);
+
+  // Hidden File Inputs for Photo Attachment & Markups JSON Import
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const markupsJsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Mobile Bottom Toolbar Tab State
+  const [mobileBottomTab, setMobileBottomTab] = useState<'none' | 'draw' | 'measure' | 'layout' | 'toolbox' | 'settings'>('none');
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   // Drawing Reading Modes
   const [theme, setTheme] = useState<CadTheme>('dark');
@@ -2017,6 +2055,25 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       ctx.restore();
     }
 
+    // CAD Markups Layer (Rendered in world coordinates, completely separate from drawing)
+    markups.forEach((m) => {
+      drawCadMarkup(ctx, m, (p) => worldToScreen(p, height), scale);
+    });
+
+    // Active Markup Draft Preview
+    if (activeMarkupTool && markupDraftPoints.length > 0) {
+      const currWorld = snapPoint || cursorPos;
+      const draftMarkup: CadMarkup = {
+        id: 'draft',
+        type: activeMarkupTool,
+        createdAt: '',
+        color: markupColor,
+        points: [...markupDraftPoints, currWorld],
+        radius: activeMarkupTool === 'circle' ? distanceBetween(markupDraftPoints[0], currWorld) : undefined,
+      };
+      drawCadMarkup(ctx, draftMarkup, (p) => worldToScreen(p, height), scale);
+    }
+
     // Mini-Map Radar in bottom right corner
     const mapBounds = getEffectiveModelBounds(drawing);
     if (showMinimap && mapBounds.width > 0 && mapBounds.height > 0) {
@@ -2166,6 +2223,10 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     snapResult,
     showMagnifier,
     mouseScreenPos,
+    markups,
+    activeMarkupTool,
+    markupDraftPoints,
+    markupColor,
     currentUnit,
     theme,
     lineWeightMultiplier,
@@ -2233,6 +2294,169 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
     if (e.button === 0) {
       const worldP = snapPoint || screenToWorld(mouseX, mouseY, canvasHeight);
+
+      if (activeMarkupTool) {
+        if (activeMarkupTool === 'line') {
+          if (markupDraftPoints.length === 0) {
+            setMarkupDraftPoints([worldP]);
+            setLastMeasurement('Markup Line: Click end point.');
+          } else {
+            const m: CadMarkup = {
+              id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type: 'line',
+              createdAt: new Date().toISOString(),
+              color: markupColor,
+              points: [markupDraftPoints[0], worldP],
+            };
+            setMarkups((prev) => [...prev, m]);
+            setMarkupDraftPoints([]);
+            setLastMeasurement('Markup Line created.');
+          }
+        } else if (activeMarkupTool === 'rect') {
+          if (markupDraftPoints.length === 0) {
+            setMarkupDraftPoints([worldP]);
+            setLastMeasurement('Markup Rectangle: Click opposite corner.');
+          } else {
+            const m: CadMarkup = {
+              id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type: 'rect',
+              createdAt: new Date().toISOString(),
+              color: markupColor,
+              points: [markupDraftPoints[0], worldP],
+            };
+            setMarkups((prev) => [...prev, m]);
+            setMarkupDraftPoints([]);
+            setLastMeasurement('Markup Rectangle created.');
+          }
+        } else if (activeMarkupTool === 'circle') {
+          if (markupDraftPoints.length === 0) {
+            setMarkupDraftPoints([worldP]);
+            setLastMeasurement('Markup Circle: Click edge point.');
+          } else {
+            const r = distanceBetween(markupDraftPoints[0], worldP);
+            const m: CadMarkup = {
+              id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type: 'circle',
+              createdAt: new Date().toISOString(),
+              color: markupColor,
+              points: [markupDraftPoints[0], worldP],
+              radius: r,
+            };
+            setMarkups((prev) => [...prev, m]);
+            setMarkupDraftPoints([]);
+            setLastMeasurement(`Markup Circle created (R = ${r.toFixed(2)} ${currentUnit}).`);
+          }
+        } else if (activeMarkupTool === 'cloud') {
+          if (markupDraftPoints.length === 0) {
+            setMarkupDraftPoints([worldP]);
+            setLastMeasurement('Revision Cloud: Click opposite corner.');
+          } else {
+            const m: CadMarkup = {
+              id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type: 'cloud',
+              createdAt: new Date().toISOString(),
+              color: markupColor,
+              points: [markupDraftPoints[0], worldP],
+            };
+            setMarkups((prev) => [...prev, m]);
+            setMarkupDraftPoints([]);
+            setLastMeasurement('Revision Cloud created.');
+          }
+        } else if (activeMarkupTool === 'leader') {
+          if (markupDraftPoints.length === 0) {
+            setMarkupDraftPoints([worldP]);
+            setLastMeasurement('Leader Arrow: Click text elbow point.');
+          } else {
+            const tip = markupDraftPoints[0];
+            setTextInputDialog({
+              open: true,
+              title: 'Leader Callout Text',
+              placeholder: 'Enter note or instruction...',
+              value: '',
+              onConfirm: (val) => {
+                const m: CadMarkup = {
+                  id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  type: 'leader',
+                  createdAt: new Date().toISOString(),
+                  color: markupColor,
+                  points: [tip, worldP],
+                  text: val,
+                };
+                setMarkups((prev) => [...prev, m]);
+                setMarkupDraftPoints([]);
+                setTextInputDialog(null);
+                setLastMeasurement('Leader Callout created.');
+              },
+            });
+          }
+        } else if (activeMarkupTool === 'text') {
+          setTextInputDialog({
+            open: true,
+            title: 'Add Text Markup',
+            placeholder: 'Type text annotation...',
+            value: '',
+            onConfirm: (val) => {
+              const m: CadMarkup = {
+                id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                type: 'text',
+                createdAt: new Date().toISOString(),
+                color: markupColor,
+                points: [worldP],
+                text: val,
+              };
+              setMarkups((prev) => [...prev, m]);
+              setTextInputDialog(null);
+              setLastMeasurement('Text Markup added.');
+            },
+          });
+        } else if (activeMarkupTool === 'flag') {
+          setTextInputDialog({
+            open: true,
+            title: 'Red-Flag Locator (Issue Pin)',
+            placeholder: 'Describe issue or defect...',
+            value: '',
+            onConfirm: (val) => {
+              const m: CadMarkup = {
+                id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                type: 'flag',
+                createdAt: new Date().toISOString(),
+                color: '#ef4444',
+                flagStatus: 'critical',
+                points: [worldP],
+                text: val,
+              };
+              setMarkups((prev) => [...prev, m]);
+              setTextInputDialog(null);
+              setLastMeasurement('Red-Flag Locator pinned.');
+            },
+          });
+        } else if (activeMarkupTool === 'photo') {
+          setPendingMarkupLocation(worldP);
+          photoInputRef.current?.click();
+        } else if (activeMarkupTool === 'voice') {
+          setTextInputDialog({
+            open: true,
+            title: 'Record Voice Note',
+            placeholder: 'Voice note transcription / description...',
+            value: 'Site inspection voice note',
+            onConfirm: (val) => {
+              const m: CadMarkup = {
+                id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                type: 'voice',
+                createdAt: new Date().toISOString(),
+                color: '#a855f7',
+                audioDurationSec: 12,
+                points: [worldP],
+                text: val,
+              };
+              setMarkups((prev) => [...prev, m]);
+              setTextInputDialog(null);
+              setLastMeasurement('Voice Note pin attached.');
+            },
+          });
+        }
+        return;
+      }
 
       if (activeTool === 'wall_takeoff') {
         const wallPick = drawing
@@ -2532,6 +2756,59 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeTool, takeoffPoints.length]);
+
+  // Photo Upload Handler for Photo Markups
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !pendingMarkupLocation) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const dataUrl = event.target?.result as string;
+      const m: CadMarkup = {
+        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'photo',
+        createdAt: new Date().toISOString(),
+        color: '#38bdf8',
+        points: [pendingMarkupLocation],
+        attachmentUrl: dataUrl,
+        attachmentName: file.name,
+        text: file.name,
+      };
+      setMarkups((prev) => [...prev, m]);
+      setPendingMarkupLocation(null);
+      setLastMeasurement(`Photo "${file.name}" attached to CAD drawing.`);
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  // Markups JSON Import Handler
+  const handleImportMarkupsJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      const imported = importMarkupsFromJson(content);
+      if (imported.length > 0) {
+        setMarkups((prev) => [...prev, ...imported]);
+        setLastMeasurement(`Imported ${imported.length} markups successfully.`);
+      } else {
+        alert('Invalid or empty markups JSON file.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleToggleFullscreen = () => {
+    if (!containerRef.current) return;
+    if (!document.fullscreenElement) {
+      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+    } else {
+      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+    }
+  };
 
   // File Upload
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -3608,6 +3885,439 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           <span>·</span>
           <span>Theme: {theme}</span>
         </div>
+      </div>
+
+      {/* Hidden File Inputs for Photo & Markups JSON */}
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handlePhotoUpload}
+        className="hidden"
+      />
+      <input
+        ref={markupsJsonInputRef}
+        type="file"
+        accept=".json"
+        onChange={handleImportMarkupsJson}
+        className="hidden"
+      />
+
+      {/* Text / Label Input Dialog for Markups */}
+      {textInputDialog && textInputDialog.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-100">
+          <div className="bg-neutral-900 border border-neutral-700 rounded-xl shadow-2xl p-4 w-full max-w-sm text-xs">
+            <div className="flex items-center justify-between pb-2 mb-3 border-b border-neutral-800">
+              <span className="font-semibold text-neutral-100 text-sm">{textInputDialog.title}</span>
+              <button
+                type="button"
+                onClick={() => setTextInputDialog(null)}
+                className="p-1 text-neutral-400 hover:text-neutral-100 rounded hover:bg-neutral-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              autoFocus
+              defaultValue={textInputDialog.value}
+              placeholder={textInputDialog.placeholder}
+              id="markup-dialog-input"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const val = (document.getElementById('markup-dialog-input') as HTMLInputElement)?.value;
+                  textInputDialog.onConfirm(val || '');
+                }
+                if (e.key === 'Escape') setTextInputDialog(null);
+              }}
+              className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-neutral-100 placeholder-neutral-500 focus:outline-none focus:border-cyan-500 mb-3"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setTextInputDialog(null)}
+                className="px-3 py-1.5 rounded text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const val = (document.getElementById('markup-dialog-input') as HTMLInputElement)?.value;
+                  textInputDialog.onConfirm(val || '');
+                }}
+                className="px-3 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-neutral-950 font-semibold transition-colors"
+              >
+                Confirm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Drawers for Mobile Bottom Toolbar */}
+      {mobileBottomTab === 'draw' && (
+        <div className="bg-neutral-900 border-t border-neutral-800 p-2.5 z-20 text-xs animate-in slide-in-from-bottom duration-150">
+          <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-neutral-800 text-[11px]">
+            <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+              <PenTool className="w-3.5 h-3.5 text-rose-400" />
+              <span>Markup & Draw Tools</span>
+            </span>
+            <div className="flex items-center gap-2">
+              {markups.length > 0 && (
+                <>
+                  <button
+                    onClick={() => drawing && exportMarkupsToJson(markups, drawing.fileName)}
+                    className="text-cyan-400 hover:text-cyan-300 flex items-center gap-1 text-[10px]"
+                    title="Export markups as JSON"
+                  >
+                    <FileDown className="w-3 h-3" />
+                    <span>Export JSON</span>
+                  </button>
+                  <button
+                    onClick={() => setMarkups([])}
+                    className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[10px]"
+                    title="Clear all markups"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear</span>
+                  </button>
+                </>
+              )}
+              <button
+                onClick={() => markupsJsonInputRef.current?.click()}
+                className="text-neutral-400 hover:text-neutral-200 flex items-center gap-1 text-[10px]"
+                title="Import markups from JSON"
+              >
+                <FileUp className="w-3 h-3" />
+                <span>Import</span>
+              </button>
+              <button onClick={() => setMobileBottomTab('none')} className="text-neutral-500 hover:text-neutral-200">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 mb-2.5">
+            {[
+              { type: 'line', label: 'Line' },
+              { type: 'leader', label: 'Arrow' },
+              { type: 'rect', label: 'Rect' },
+              { type: 'circle', label: 'Circle' },
+              { type: 'cloud', label: 'Cloud' },
+              { type: 'text', label: 'Text' },
+              { type: 'flag', label: 'Red-Flag' },
+              { type: 'voice', label: 'Voice' },
+            ].map((tool) => (
+              <button
+                key={tool.type}
+                onClick={() => {
+                  setActiveMarkupTool((t) => (t === tool.type ? null : (tool.type as CadMarkupType)));
+                  setMarkupDraftPoints([]);
+                }}
+                className={`py-1.5 px-2 rounded flex flex-col items-center gap-1 text-[11px] font-medium border transition-colors ${
+                  activeMarkupTool === tool.type
+                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
+                    : 'bg-neutral-950 text-neutral-300 border-neutral-800 hover:bg-neutral-800'
+                }`}
+              >
+                <span>{tool.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Color Palette Swatches */}
+          <div className="flex items-center gap-2 pt-1 border-t border-neutral-800/80">
+            <span className="text-[10px] text-neutral-500 uppercase tracking-wide">Color:</span>
+            {['#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#a855f7', '#ffffff'].map((c) => (
+              <button
+                key={c}
+                onClick={() => setMarkupColor(c)}
+                className={`w-4 h-4 rounded-full border transition-transform ${
+                  markupColor === c ? 'scale-125 border-white shadow-xs' : 'border-neutral-700 opacity-70 hover:opacity-100'
+                }`}
+                style={{ backgroundColor: c }}
+              />
+            ))}
+            {markups.length > 0 && (
+              <span className="text-[10px] text-neutral-500 ml-auto font-mono">
+                {markups.length} {markups.length === 1 ? 'markup' : 'markups'} on drawing
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {mobileBottomTab === 'measure' && (
+        <div className="bg-neutral-900 border-t border-neutral-800 p-2.5 z-20 text-xs animate-in slide-in-from-bottom duration-150">
+          <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-neutral-800 text-[11px]">
+            <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+              <Ruler className="w-3.5 h-3.5 text-sky-400" />
+              <span>CAD Measure Suite</span>
+            </span>
+            <button onClick={() => setMobileBottomTab('none')} className="text-neutral-500 hover:text-neutral-200">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+            {[
+              { tool: 'measure_distance', label: 'Distance', icon: Ruler },
+              { tool: 'measure_continuous', label: 'Continuous', icon: Activity },
+              { tool: 'measure_area', label: 'Area', icon: Square },
+              { tool: 'measure_radius', label: 'Radius', icon: Circle },
+              { tool: 'measure_angle', label: 'Angle', icon: Compass },
+              { tool: 'measure_coordinate', label: 'Point XY', icon: MapPin },
+            ].map(({ tool, label, icon: Icon }) => (
+              <button
+                key={tool}
+                onClick={() => {
+                  setActiveTool(tool as CadTool);
+                  setDistancePoints([]);
+                  setContinuousPoints([]);
+                  setAreaPoints([]);
+                  setAnglePoints([]);
+                }}
+                className={`py-2 px-2 rounded flex flex-col items-center gap-1 text-[11px] font-medium border transition-colors ${
+                  activeTool === tool
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                    : 'bg-neutral-950 text-neutral-300 border-neutral-800 hover:bg-neutral-800'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {mobileBottomTab === 'layout' && (
+        <div className="bg-neutral-900 border-t border-neutral-800 p-2.5 z-20 text-xs animate-in slide-in-from-bottom duration-150">
+          <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-neutral-800 text-[11px]">
+            <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+              <Layout className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Model & Paper Space Layouts</span>
+            </span>
+            <button onClick={() => setMobileBottomTab('none')} className="text-neutral-500 hover:text-neutral-200">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {availableLayouts.map((lName) => (
+              <button
+                key={lName}
+                onClick={() => {
+                  setActiveLayout(lName);
+                  handleFitExtents(lName === 'Model' ? 'building' : 'all');
+                }}
+                className={`px-3 py-1.5 rounded-lg border font-mono text-xs transition-colors ${
+                  activeLayout === lName
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 font-bold'
+                    : 'bg-neutral-950 text-neutral-300 border-neutral-800 hover:bg-neutral-800'
+                }`}
+              >
+                {lName}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {mobileBottomTab === 'toolbox' && (
+        <div className="bg-neutral-900 border-t border-neutral-800 p-2.5 z-20 text-xs animate-in slide-in-from-bottom duration-150">
+          <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-neutral-800 text-[11px]">
+            <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+              <Sliders className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Toolbox & Navigation</span>
+            </span>
+            <button onClick={() => setMobileBottomTab('none')} className="text-neutral-500 hover:text-neutral-200">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <button
+              onClick={() => {
+                setIsSearchOpen(true);
+                setMobileBottomTab('none');
+              }}
+              className="p-2 rounded bg-neutral-950 border border-neutral-800 text-left text-neutral-300 hover:text-cyan-300 hover:bg-neutral-800 flex items-center gap-2"
+            >
+              <Search className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Text Search (Ctrl+F)</span>
+            </button>
+            <button
+              onClick={handleExportAllText}
+              className="p-2 rounded bg-neutral-950 border border-neutral-800 text-left text-neutral-300 hover:text-cyan-300 hover:bg-neutral-800 flex items-center gap-2"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Extract All Text</span>
+            </button>
+            <button
+              onClick={() => handleFitExtents('building')}
+              className="p-2 rounded bg-neutral-950 border border-neutral-800 text-left text-neutral-300 hover:text-cyan-300 hover:bg-neutral-800 flex items-center gap-2"
+            >
+              <LocateFixed className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Focus Building</span>
+            </button>
+            <button
+              onClick={handleToggleFullscreen}
+              className="p-2 rounded bg-neutral-950 border border-neutral-800 text-left text-neutral-300 hover:text-cyan-300 hover:bg-neutral-800 flex items-center gap-2"
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {mobileBottomTab === 'settings' && (
+        <div className="bg-neutral-900 border-t border-neutral-800 p-2.5 z-20 text-xs animate-in slide-in-from-bottom duration-150">
+          <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-neutral-800 text-[11px]">
+            <span className="font-semibold text-neutral-200 flex items-center gap-1.5">
+              <Settings className="w-3.5 h-3.5 text-purple-400" />
+              <span>Viewport Settings</span>
+            </span>
+            <button onClick={() => setMobileBottomTab('none')} className="text-neutral-500 hover:text-neutral-200">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1.5">
+              <span className="text-neutral-500">Theme:</span>
+              <div className="flex bg-neutral-950 rounded border border-neutral-800 p-0.5">
+                {(['dark', 'blueprint', 'paper'] as CadTheme[]).map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => setTheme(t)}
+                    className={`px-2 py-0.5 rounded text-[10px] capitalize ${
+                      theme === t ? 'bg-neutral-800 text-cyan-300 font-bold' : 'text-neutral-400'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-neutral-500">Lineweight:</span>
+              <button
+                onClick={() => setLineWeightMultiplier((w) => (w === 1 ? 1.8 : w === 1.8 ? 2.5 : 1))}
+                className="px-2 py-0.5 rounded bg-neutral-950 border border-neutral-800 font-mono text-[10px] text-cyan-300"
+              >
+                {lineWeightMultiplier}X
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setSnapEnabled(!snapEnabled)}
+                className={`px-2 py-0.5 rounded text-[10px] border font-mono ${
+                  snapEnabled ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-neutral-500 border-transparent'
+                }`}
+              >
+                SNAP
+              </button>
+              <button
+                onClick={() => setGridEnabled(!gridEnabled)}
+                className={`px-2 py-0.5 rounded text-[10px] border font-mono ${
+                  gridEnabled ? 'bg-neutral-800 text-neutral-200 border-neutral-700' : 'text-neutral-500 border-transparent'
+                }`}
+              >
+                GRID
+              </button>
+              <button
+                onClick={() => setShowMagnifier(!showMagnifier)}
+                className={`px-2 py-0.5 rounded text-[10px] border font-mono ${
+                  showMagnifier ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'text-neutral-500 border-transparent'
+                }`}
+              >
+                MAG
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile-Optimized Bottom Command Toolbar */}
+      <div className="h-12 bg-neutral-900 border-t border-neutral-800 flex items-center justify-around px-2 z-20 text-[10px] text-neutral-400 select-none">
+        <button
+          onClick={() => {
+            setMobileBottomTab((t) => (t === 'draw' ? 'none' : 'draw'));
+          }}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            mobileBottomTab === 'draw' || activeMarkupTool ? 'text-rose-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <PenTool className="w-4 h-4" />
+          <span>Draw</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setMobileBottomTab((t) => (t === 'measure' ? 'none' : 'measure'));
+          }}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            mobileBottomTab === 'measure' || activeTool.startsWith('measure') ? 'text-sky-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Ruler className="w-4 h-4" />
+          <span>Measure</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveMarkupTool('photo');
+            setLastMeasurement('Click anywhere on the CAD drawing to attach a site photo.');
+          }}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            activeMarkupTool === 'photo' ? 'text-cyan-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Camera className="w-4 h-4" />
+          <span>Photo</span>
+        </button>
+
+        <button
+          onClick={onToggleLayersPanel}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            isLayersPanelVisible ? 'text-amber-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          <span>Layer</span>
+        </button>
+
+        <button
+          onClick={() => setMobileBottomTab((t) => (t === 'layout' ? 'none' : 'layout'))}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            mobileBottomTab === 'layout' ? 'text-cyan-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Layout className="w-4 h-4" />
+          <span>Layout</span>
+        </button>
+
+        <button
+          onClick={() => setMobileBottomTab((t) => (t === 'toolbox' ? 'none' : 'toolbox'))}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            mobileBottomTab === 'toolbox' ? 'text-emerald-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Sliders className="w-4 h-4" />
+          <span>Toolbox</span>
+        </button>
+
+        <button
+          onClick={() => setMobileBottomTab((t) => (t === 'settings' ? 'none' : 'settings'))}
+          className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${
+            mobileBottomTab === 'settings' ? 'text-purple-400 font-bold' : 'hover:text-neutral-200'
+          }`}
+        >
+          <Settings className="w-4 h-4" />
+          <span>Settings</span>
+        </button>
       </div>
     </div>
   );
