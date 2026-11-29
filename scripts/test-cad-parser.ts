@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { parseDxfString } from '../src/utils/cadParser';
+import { ensureDrawingSpatialIndex } from '../src/utils/cadGeometry';
 
 const entity = (type: string, fields: [number, string | number][]) =>
   `0\n${type}\n${fields.map(([code, value]) => `${code}\n${value}\n`).join('')}`;
@@ -32,6 +33,8 @@ const entities = [
   entity('INSERT', [[8, 'TEST'], [2, 'B'], [10, 100], [20, 0], [41, -2], [42, 1], [50, 90]]),
   entity('LEADER', [[8, 'TEST'], [10, 0], [20, 0], [10, 5], [20, 5]]),
   entity('HATCH', [[8, 'TEST'], [91, 1], [92, 3], [72, 0], [73, 1], [93, 4], [10, 0], [20, 0], [10, 10], [20, 0], [10, 10], [20, 10], [10, 0], [20, 10], [97, 0]]),
+  entity('HATCH', [[5, 'HATCH_EDGE'], [8, 'TEST'], [70, 0], [52, 15], [41, 2], [91, 1], [92, 1], [93, 2], [72, 1], [10, 0], [20, 0], [11, 10], [21, 0], [72, 2], [10, 5], [20, 0], [40, 5], [50, 0], [51, 180], [73, 1], [78, 1], [53, 45], [43, 0], [44, 0], [45, 0], [46, -2], [79, 0]]),
+  entity('HATCH', [[5, 'HATCH_SOLID'], [8, 'TEST'], [70, 1], [91, 1], [92, 3], [72, 0], [73, 1], [93, 4], [10, 20], [20, 20], [10, 30], [20, 20], [10, 30], [20, 30], [10, 20], [20, 30]]),
 ].join('');
 
 const dxf = `0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n` +
@@ -48,9 +51,18 @@ assert.equal(drawing.layers.FROZEN.visible, false, 'Frozen/off layer state shoul
 assert.equal(drawing.layers.TEST.color, '#3366FF', 'Layer true colour should override ACI');
 assert(drawing.entities.some((item) => item.id.includes('B1') && item.startPoint?.x === 100 && item.startPoint?.y === 0), 'Mirrored and rotated INSERT geometry should be transformed');
 assert(drawing.entities.some((item) => item.sourceType === 'HATCH' && item.isClosed), 'Closed HATCH boundary should be extracted');
+const edgeHatch = drawing.entities.find((item) => item.handle === 'HATCH_EDGE');
+assert((edgeHatch?.hatchLoops?.[0]?.length ?? 0) > 3, 'Edge-based HATCH should include sampled arc boundary points');
+assert.equal(edgeHatch?.hatchPatternLines?.[0]?.angle, 45, 'HATCH pattern angle should be retained');
+assert.equal(edgeHatch?.hatchScale, 2, 'HATCH pattern scale should be retained');
+const solidHatch = drawing.entities.find((item) => item.handle === 'HATCH_SOLID');
+assert.equal(solidHatch?.hatchSolid, true, 'Solid HATCH flag should be retained');
 assert(drawing.entities.some((item) => item.id.includes('DIM_LINE')), 'Dimension anonymous block should be exploded into child entities');
 assert(drawing.spatialIndex, 'Spatial index should be built');
 assert(drawing.spatialIndex.cells.size > 0, 'Spatial index should have populated cells');
+const restoredDrawing = ensureDrawingSpatialIndex(JSON.parse(JSON.stringify(drawing)));
+assert(restoredDrawing.spatialIndex?.cells instanceof Map, 'Spatial index Map should be restored after JSON storage round-trip');
+assert(restoredDrawing.spatialIndex.cells.size > 0, 'Restored spatial index should contain indexed cells');
 
 // Test Arc tight bounding box
 const arcEnt = drawing.entities.find((e) => e.type === 'ARC');

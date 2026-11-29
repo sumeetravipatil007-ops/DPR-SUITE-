@@ -1,70 +1,114 @@
-import { DPRRecord, Floor, Project } from '../types/project';
+import { DPRRecord, Floor, Project, WorkArea } from '../types/project';
 import { computeModelBounds, parseDxfString } from './cadParser';
+import { ensureDrawingSpatialIndex } from './cadGeometry';
 import { suggestLayerColor } from './dxfColors';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from './sampleDxfDrawings';
+import { initializeWorkAreaFloors, WORK_AREAS } from './workAreaFloors';
 
 const STORAGE_KEY = 'dpr_cad_construction_projects_v2';
 const ACTIVE_PROJECT_KEY = 'dpr_cad_active_project_id';
+
+export function normalizeProjectDrawings(projects: Project[]): Project[] {
+  return projects.map((sourceProject) => {
+    const project = initializeWorkAreaFloors(sourceProject);
+    const floorsByWorkArea = { ...project.floorsByWorkArea };
+    WORK_AREAS.forEach((workArea) => {
+      floorsByWorkArea[workArea] = (floorsByWorkArea[workArea] || []).map((floor) => {
+        const { drawing: legacyDrawing, ...floorData } = floor;
+        const drawing = floor.drawingsByWorkArea?.[workArea]
+          || (workArea === 'finishing' ? legacyDrawing : undefined);
+        const drawingsByWorkArea = drawing ? { [workArea]: drawing } : {};
+        if (drawing) {
+          const enrichedDrawing = ensureDrawingSpatialIndex(drawing);
+          if (!enrichedDrawing.modelBounds) {
+            enrichedDrawing.modelBounds = computeModelBounds(enrichedDrawing.entities, enrichedDrawing.bounds);
+          }
+          if (enrichedDrawing.bounds.width > 500 && enrichedDrawing.units === 'm') {
+            enrichedDrawing.units = 'mm';
+            enrichedDrawing.unitScaleFactor = 0.001;
+          }
+          const drawingLayers = enrichedDrawing.layers;
+          const layerValues = Object.values(drawingLayers);
+          const isAllGray = layerValues.length > 2 && layerValues.every(
+            (layer) => !layer.color || layer.color === '#94A3B8' || layer.color === '#FFFFFF' || layer.color === '#64748B'
+          );
+          if (isAllGray) {
+            let idx = 0;
+            Object.keys(drawingLayers).forEach((name) => {
+              drawingLayers[name].color = suggestLayerColor(name, idx++);
+            });
+          }
+          drawingsByWorkArea[workArea] = enrichedDrawing;
+        }
+        return { ...floorData, drawingsByWorkArea };
+      });
+    });
+
+    return {
+      ...project,
+      floors: floorsByWorkArea.finishing || project.floors,
+      floorsByWorkArea,
+      dprRecords: project.dprRecords.map((record) => ({ ...record, workArea: record.workArea || 'finishing' })),
+    };
+  });
+}
 
 export function getStoredProjects(): Project[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
       const initial = createSeedProject();
-      saveProjects([initial]);
-      return [initial];
+      const normalized = normalizeProjectDrawings([initial]);
+      saveProjects(normalized);
+      return normalized;
     }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) {
       const initial = createSeedProject();
-      saveProjects([initial]);
-      return [initial];
+      const normalized = normalizeProjectDrawings([initial]);
+      saveProjects(normalized);
+      return normalized;
     }
 
-    // Auto-enrich any existing drawings with modelBounds and auto-scale mm units & layer colors
-    parsed.forEach((proj: Project) => {
-      proj.floors?.forEach((floor) => {
-        if (floor.drawing) {
-          if (!floor.drawing.modelBounds) {
-            floor.drawing.modelBounds = computeModelBounds(floor.drawing.entities, floor.drawing.bounds);
-          }
-          if (floor.drawing.bounds.width > 500 && floor.drawing.units === 'm') {
-            floor.drawing.units = 'mm';
-            floor.drawing.unitScaleFactor = 0.001;
-          }
-          if (floor.drawing.layers) {
-            const drawingLayers = floor.drawing.layers;
-            const layerValues = Object.values(drawingLayers);
-            const isAllGray =
-              layerValues.length > 2 &&
-              layerValues.every(
-                (l: any) => !l.color || l.color === '#94A3B8' || l.color === '#FFFFFF' || l.color === '#64748B'
-              );
-            if (isAllGray) {
-              let idx = 0;
-              Object.keys(drawingLayers).forEach((name) => {
-                drawingLayers[name].color = suggestLayerColor(name, idx++);
-              });
-            }
-          }
-        }
-      });
-    });
-
-    return parsed;
+    const normalized = normalizeProjectDrawings(parsed as Project[]);
+    saveProjects(normalized);
+    return normalized;
 
   } catch (err) {
     console.error('Failed to load projects from storage:', err);
-    const initial = createSeedProject();
-    return [initial];
+    return normalizeProjectDrawings([createSeedProject()]);
   }
 }
 
-export function saveProjects(projects: Project[]): void {
+export function serializeProjects(projects: Project[]): string {
+  return JSON.stringify(projects, function (key, value) {
+    if (key === 'spatialIndex') return undefined;
+    if (key === 'floors' && this.floorsByWorkArea?.finishing) return undefined;
+    return value;
+  });
+}
+
+export function saveProjects(projects: Project[]): string | null {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
+    const serialized = serializeProjects(projects);
+    localStorage.setItem(STORAGE_KEY, serialized);
+    return serialized;
   } catch (err) {
-    console.error('Failed to save projects to storage:', err);
+    try {
+      localStorage.clear();
+      const compact = JSON.stringify(projects, function (key, value) {
+        if (key === 'spatialIndex' || key === 'cadHighlightGeometry' || key === 'pointMap') {
+          return undefined;
+        }
+        return value;
+      });
+      localStorage.setItem(STORAGE_KEY, compact);
+      console.warn('Storage quota exceeded; saved a compact project snapshot instead.');
+      return compact;
+    } catch {
+      console.error('Failed to save projects to storage:', err);
+      return null;
+    }
   }
 }
 
@@ -96,7 +140,7 @@ export function createSeedProject(): Project {
     name: 'Ground Floor (+0.00m)',
     levelNumber: 0,
     height: 3.2,
-    drawing: archDrawing,
+    drawingsByWorkArea: { finishing: archDrawing },
     createdAt: '2026-10-25T08:00:00.000Z',
     elements: [
       {
@@ -227,7 +271,7 @@ export function createSeedProject(): Project {
     name: 'First Floor Structural (+3.20m)',
     levelNumber: 1,
     height: 3.4,
-    drawing: structDrawing,
+    drawingsByWorkArea: { rcc: structDrawing },
     createdAt: '2026-10-25T08:30:00.000Z',
     elements: [
       {
@@ -282,7 +326,7 @@ export function createSeedProject(): Project {
     elements: [],
   };
 
-  const sampleDprRecords: DPRRecord[] = [
+  const sampleDprRecords: Omit<DPRRecord, 'workArea'>[] = [
     {
       slNo: 1,
       id: 'dpr_001',
@@ -407,7 +451,7 @@ export function createSeedProject(): Project {
     status: 'Active',
     defaultUnits: 'm',
     floors: [groundFloor, firstFloor, secondFloor],
-    dprRecords: sampleDprRecords,
+    dprRecords: sampleDprRecords.map((record) => ({ ...record, workArea: 'finishing' })),
     createdAt: '2026-10-25T07:30:00.000Z',
     updatedAt: new Date().toISOString(),
   };

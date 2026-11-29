@@ -21,6 +21,13 @@ export interface CadPoint {
   z?: number;
 }
 
+export interface CadHatchPatternLine {
+  angle: number;
+  origin: CadPoint;
+  offset: CadPoint;
+  dashes: number[];
+}
+
 export interface CadEntity {
   id: string;
   type: CadEntityType | string;
@@ -42,7 +49,19 @@ export interface CadEntity {
   textHeight?: number;
   textRotation?: number;
   textAlign?: string;
+  textVerticalAlign?: 'top' | 'middle' | 'bottom' | 'baseline';
+  textWidthFactor?: number;
+  textObliqueAngle?: number;
+  textLineSpacingFactor?: number;
+  textFitWidth?: number;
   isClosed?: boolean;
+  hatchSolid?: boolean;
+  hatchLoops?: CadPoint[][];
+  hatchPatternLines?: CadHatchPatternLine[];
+  hatchScale?: number;
+  hatchAngle?: number;
+  hatchStyle?: number;
+  hatchPatternName?: string;
   // Calculated geometry
   length?: number; // in drawing units
   area?: number;   // in drawing units²
@@ -107,4 +126,3 @@ export interface CadDrawingData {
   textStyles?: Record<string, { height?: number; widthFactor?: number; fontFamily?: string }>;
   layouts?: string[]; // available layout names (model + paper space tabs)
 }
-

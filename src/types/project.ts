@@ -29,9 +29,66 @@ export type ConstructionActivityType =
   | 'External Plaster'
   | 'Concrete'
   | 'Slab Concrete'
+  | 'Bars Used'
   | 'Shuttering'
   | 'Flooring'
   | 'Painting';
+
+export type WorkArea = 'rcc' | 'finishing' | 'electrical' | 'hvac';
+
+export type ProjectWorkScopeKey =
+  | 'concrete'
+  | 'barsUsed'
+  | 'brickwork'
+  | 'plaster'
+  | 'shuttering'
+  | 'flooring';
+
+export type ProjectWorkScopeTotals = Partial<Record<ProjectWorkScopeKey, number>>;
+
+export type BlockworkStage = 'lower' | 'sill_band' | 'upper';
+
+export interface WipMarker {
+  id: string; // e.g. "WIP-1700000000-abc"
+  floorId: string;
+  position: CadPoint;
+  activity: ConstructionActivityType | string; // e.g. "Brickwork"
+  label: string; // e.g. "Block work"
+  status: 'active' | 'turned_off';
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface RectificationTicket {
+  id: string; // e.g. "TKT-1001"
+  projectId: string;
+  floorId: string;
+  floorName: string;
+  activity: string; // e.g. "Block work", "Internal Plaster", etc.
+  description: string; // Complaint or rectification work required
+  concernedEngineer: string; // Concerned engineer assigned
+  raisedBy: string;
+  raisedAt: string; // ISO date string
+  status: 'Open' | 'Completed'; // Initially Open (Red), turns Completed (Green)
+  priority?: 'Minor' | 'Moderate' | 'Critical';
+  beforePhoto?: string; // Attached defect photo (data URL / base64)
+  afterPhoto?: string; // Rectified after photo (data URL / base64)
+  cadEntityId?: string;
+  wallBoundaryEntityIds?: string[];
+  cadHighlightGeometry?: CadPoint[];
+  locationDetails?: string; // e.g. "Wall: 5.460 m · First Floor"
+  resolvedAt?: string;
+  resolvedRemarks?: string;
+  resolvedBy?: string;
+}
+
+export interface BlockworkProgress {
+  stage: BlockworkStage;
+  height: number;
+  totalWallHeight: number;
+  lowerWallHeight: number;
+  sillBandThickness: number;
+}
 
 export const FINISHING_ACTIVITY_SEQUENCE: {
   value: ConstructionActivityType;
@@ -57,9 +114,14 @@ export const FINISHING_ACTIVITY_SEQUENCE: {
 
 export interface CadTakeoffDraft {
   mode: 'wall' | 'area';
+  rccCategory?: ElementCategory;
+  rccLabel?: string;
+  floorId: string;
+  isContinuousPath?: boolean;
   activity: ConstructionActivityType;
   highlightGeometry?: CadPoint[];
   cadEntityId?: string;
+  wallBoundaryEntityIds?: string[];
   length: number;
   area: number;
   perimeter: number;
@@ -121,22 +183,26 @@ export interface QuantityCalculation {
 export interface DPRRecord {
   slNo: number;
   id: string;
+  workArea: WorkArea;
   date: string; // YYYY-MM-DD
   projectId: string;
   projectName: string;
   floorId: string;
   floorName: string;
   elementId: string;
+  gridAxis?: string;
   wallBoundaryId?: string;
   wallBoundaryEntityIds?: string[];
   elementName: string;
   activity: ConstructionActivityType;
   quantity: number;
-  unit: 'm' | 'm²' | 'm³';
+  unit: 'm' | 'm²' | 'm³' | 'kg';
   calculatedFromCad: boolean;
   remarks: string;
   status: 'Not Started' | 'In Progress' | 'Completed' | 'Verified';
   engineerName?: string;
+  subcontractorName?: string;
+  blockworkProgress?: BlockworkProgress;
 }
 
 export interface Floor {
@@ -144,6 +210,7 @@ export interface Floor {
   name: string; // e.g. "Basement Level", "Ground Floor", "First Floor", "Second Floor"
   levelNumber: number; // -1, 0, 1, 2...
   height: number; // clear floor height in meters, e.g. 3.2m
+  drawingsByWorkArea?: Partial<Record<WorkArea, CadDrawingData>>;
   drawing?: CadDrawingData;
   elements: ConstructionElement[];
   createdAt: string;
@@ -163,7 +230,12 @@ export interface Project {
   status: 'Active' | 'On Hold' | 'Completed';
   defaultUnits: DrawingUnit;
   floors: Floor[];
+  floorsByWorkArea?: Partial<Record<WorkArea, Floor[]>>;
   dprRecords: DPRRecord[];
+  rectificationTickets?: RectificationTicket[];
+  wipMarkers?: WipMarker[];
+  workScopeTotals?: ProjectWorkScopeTotals;
+  boqQuantities?: Partial<Record<ConstructionActivityType, number>>;
   createdAt: string;
   updatedAt: string;
 }

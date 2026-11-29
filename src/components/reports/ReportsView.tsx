@@ -1,7 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { FINISHING_ACTIVITY_SEQUENCE, Project } from '../../types/project';
-import { exportDprToCsv } from '../../utils/csvExport';
-import { generateDprPdf } from '../../utils/pdfExport';
+import { isPlasteringActivity } from '../../utils/dprMetrics';
 import {
   Calendar,
   Download,
@@ -18,18 +17,25 @@ interface ReportsViewProps {
   project: Project;
 }
 
+const getTodayDateKey = () => {
+  const today = new Date();
+  const month = String(today.getMonth() + 1).padStart(2, '0');
+  const day = String(today.getDate()).padStart(2, '0');
+  return `${today.getFullYear()}-${month}-${day}`;
+};
+
 export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
   const [reportType, setReportType] = useState<'dpr' | 'floor_wise' | 'activity_wise' | 'executive'>('dpr');
   const [selectedFloor, setSelectedFloor] = useState<string>('ALL');
   const [selectedActivity, setSelectedActivity] = useState<string>('ALL');
-  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [selectedDate, setSelectedDate] = useState<string>(getTodayDateKey);
 
   // Filter records
   const filteredRecords = useMemo(() => {
     return project.dprRecords.filter((r) => {
       if (selectedFloor !== 'ALL' && r.floorId !== selectedFloor) return false;
       if (selectedActivity !== 'ALL' && r.activity !== selectedActivity) return false;
-      if (selectedDate && r.date !== selectedDate) return false;
+      if (r.date !== selectedDate) return false;
       return true;
     });
   }, [project.dprRecords, selectedFloor, selectedActivity, selectedDate]);
@@ -48,7 +54,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
       };
     });
 
-    project.dprRecords.forEach((r) => {
+    filteredRecords.forEach((r) => {
       if (!summary[r.floorId]) {
         summary[r.floorId] = {
           floorName: r.floorName,
@@ -62,17 +68,17 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
       summary[r.floorId].count++;
       if (r.activity === 'Concrete' || r.activity === 'Slab Concrete') summary[r.floorId].concrete += r.quantity;
       if (r.activity === 'Brickwork') summary[r.floorId].brickwork += r.quantity;
-      if (r.activity === 'Internal Plaster' || r.activity === 'External Plaster') summary[r.floorId].plaster += r.quantity;
+      if (isPlasteringActivity(r.activity)) summary[r.floorId].plaster += r.quantity;
       if (r.activity === 'Shuttering') summary[r.floorId].shuttering += r.quantity;
     });
 
     return Object.values(summary);
-  }, [project.floors, project.dprRecords]);
+  }, [project.floors, filteredRecords]);
 
   // Activity-wise Aggregations
   const activitySummaries = useMemo(() => {
     const map: Record<string, { activity: string; quantity: number; unit: string; count: number }> = {};
-    project.dprRecords.forEach((r) => {
+    filteredRecords.forEach((r) => {
       if (!map[r.activity]) {
         map[r.activity] = { activity: r.activity, quantity: 0, unit: r.unit, count: 0 };
       }
@@ -80,7 +86,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
       map[r.activity].count++;
     });
     return Object.values(map);
-  }, [project.dprRecords]);
+  }, [filteredRecords]);
 
   const handleExportPdf = () => {
     let title = 'DAILY PROGRESS REPORT (DPR)';
@@ -88,18 +94,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
     if (reportType === 'activity_wise') title = 'ACTIVITY-WISE QUANTITY SUMMARY REPORT';
     if (reportType === 'executive') title = 'PROJECT EXECUTIVE PROGRESS SUMMARY';
 
-    generateDprPdf({
+    void import('../../utils/pdfExport').then(({ generateDprPdf }) => generateDprPdf({
       project,
       records: filteredRecords,
       reportTitle: title,
-      reportDate: selectedDate || new Date().toISOString().split('T')[0],
+      reportDate: selectedDate,
       floorFilter: selectedFloor === 'ALL' ? undefined : project.floors.find((f) => f.id === selectedFloor)?.name,
       activityFilter: selectedActivity === 'ALL' ? undefined : selectedActivity,
-    });
+    }));
   };
 
   const handleExportCsv = () => {
-    exportDprToCsv(project, filteredRecords, `Report_${reportType}`);
+    void import('../../utils/csvExport').then(({ exportDprToCsv }) =>
+      exportDprToCsv(project, filteredRecords, `Report_${reportType}`, selectedDate)
+    );
   };
 
   return (
@@ -193,11 +201,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
               onChange={(e) => setSelectedDate(e.target.value)}
               className="bg-transparent text-neutral-200 text-xs focus:outline-hidden cursor-pointer"
             />
-            {selectedDate && (
-              <button onClick={() => setSelectedDate('')} className="text-neutral-500 hover:text-neutral-300 text-xs">
-                Clear
-              </button>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5 bg-neutral-950 px-3 py-1.5 rounded border border-neutral-800">
@@ -231,6 +234,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ project }) => {
               <option value="Flooring">Flooring / Screed (Legacy)</option>
               <option value="Concrete">Concrete</option>
               <option value="Slab Concrete">Slab Concrete</option>
+              <option value="Bars Used">Bars Used</option>
               <option value="Shuttering">Shuttering</option>
             </select>
           </div>

@@ -1,10 +1,12 @@
 import React, { useState, useMemo } from 'react';
-import { ConstructionActivityType, ConstructionElement, DPRRecord, ElementCategory, FINISHING_ACTIVITY_SEQUENCE, Floor, Project } from '../../types/project';
+import { ConstructionActivityType, ConstructionElement, DPRRecord, ElementCategory, FINISHING_ACTIVITY_SEQUENCE, Floor, Project, WorkArea } from '../../types/project';
 import { calculateElementQuantity, getRecommendedActivities } from '../../utils/quantityCalculator';
 import { Calculator, CheckCircle2, ChevronRight, FileCheck, Layers, Plus, Ruler, Trash2 } from 'lucide-react';
 
 interface QuantityCalculatorViewProps {
   project: Project;
+  workArea: WorkArea;
+  activeFloorId?: string;
   onAddToDpr: (
     element: ConstructionElement,
     activity: ConstructionActivityType,
@@ -12,12 +14,16 @@ interface QuantityCalculatorViewProps {
     unit: 'm' | 'm²' | 'm³',
     remarks: string
   ) => void;
+  onChooseConcreteFromDrawing?: (category: string, elementCategory: ElementCategory, mode: 'wall' | 'area') => void;
   onNavigateToDpr?: () => void;
 }
 
 export const QuantityCalculatorView: React.FC<QuantityCalculatorViewProps> = ({
   project,
+  workArea,
+  activeFloorId,
   onAddToDpr,
+  onChooseConcreteFromDrawing,
   onNavigateToDpr,
 }) => {
   // Collect all elements across all floors
@@ -113,6 +119,8 @@ export const QuantityCalculatorView: React.FC<QuantityCalculatorViewProps> = ({
   });
 
   const [recordedSuccess, setRecordedSuccess] = useState(false);
+  const [expandedConcreteSection, setExpandedConcreteSection] = useState<string | null>(null);
+  const [manualConcreteQuantities, setManualConcreteQuantities] = useState<Record<string, string>>({});
 
   const handlePushToDpr = () => {
     onAddToDpr(
@@ -142,6 +150,143 @@ export const QuantityCalculatorView: React.FC<QuantityCalculatorViewProps> = ({
   const removeDeductionRow = (id: string) => {
     setDeductionsList((prev) => prev.filter((d) => d.id !== id));
   };
+
+  if (workArea === 'rcc') {
+    const rccQuantityGroups = [
+      { title: 'Concrete', description: 'Concrete quantity sections', icon: Calculator },
+      { title: 'BBS', description: 'Bar bending schedule sections', icon: Layers },
+    ];
+    const rccElements = ['Footing', 'Plinth', 'Columns', 'Beams', 'Slab'];
+    const rccCategories: Record<string, ElementCategory> = {
+      Footing: 'Other',
+      Plinth: 'Other',
+      Columns: 'Column',
+      Beams: 'Beam',
+      Slab: 'Slab',
+    };
+
+    const handleSaveManualConcreteQuantity = (category: string) => {
+      const quantity = Number(manualConcreteQuantities[category]);
+      const floor = project.floors.find((item) => item.id === activeFloorId) || project.floors[0];
+      if (!Number.isFinite(quantity) || quantity <= 0 || !floor) return;
+      const timestamp = new Date().toISOString();
+      const element: ConstructionElement = {
+        id: `RCC-${category.toUpperCase()}-${Date.now()}`,
+        name: `${category} Concrete`,
+        category: rccCategories[category],
+        floorId: floor.id,
+        floorName: floor.name,
+        cadLayer: 'MANUAL',
+        geometricLength: 0,
+        geometricArea: 0,
+        perimeter: 0,
+        siteWidth: 0,
+        siteHeight: 0,
+        siteThickness: 0,
+        openingDeductions: 0,
+        remarks: 'Manual RCC concrete quantity',
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      onAddToDpr(element, 'Concrete', quantity, 'm³', element.remarks);
+      setManualConcreteQuantities((current) => ({ ...current, [category]: '' }));
+    };
+
+    return (
+      <div className="flex-1 flex flex-col h-full overflow-hidden bg-neutral-950 text-xs">
+        <header className="flex items-center justify-between border-b border-neutral-800 bg-neutral-900 px-6 py-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Calculator className="h-5 w-5 text-cyan-400" />
+              <h2 className="text-base font-semibold text-neutral-100">RCC Quantity Calculator</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-neutral-400">Concrete and bar bending schedule quantities</p>
+          </div>
+          {onNavigateToDpr && (
+            <button
+              type="button"
+              onClick={onNavigateToDpr}
+              className="flex items-center gap-1.5 rounded border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-700 hover:text-white"
+            >
+              <span>View DPR Worksheet</span>
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          )}
+        </header>
+
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+            {rccQuantityGroups.map(({ title, description, icon: Icon }) => (
+              <section key={title} aria-labelledby={`rcc-${title.toLowerCase()}-heading`} className="border-t-2 border-cyan-500/60 bg-neutral-900/70">
+                <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-4">
+                  <Icon className="h-5 w-5 text-cyan-400" />
+                  <div>
+                    <h3 id={`rcc-${title.toLowerCase()}-heading`} className="text-sm font-semibold text-neutral-100">{title}</h3>
+                    <p className="mt-0.5 text-[11px] text-neutral-500">{description}</p>
+                  </div>
+                </header>
+                <div className="divide-y divide-neutral-800/80">
+                  {rccElements.map((element, index) => (
+                    <div key={element}>
+                      <button
+                        type="button"
+                        aria-expanded={expandedConcreteSection === element}
+                        onClick={() => setExpandedConcreteSection((current) => current === element ? null : element)}
+                        className="flex w-full items-center gap-3 px-4 py-4 text-left transition-colors hover:bg-neutral-800/50"
+                      >
+                        <span className="w-6 font-mono text-[10px] text-neutral-600">{String(index + 1).padStart(2, '0')}</span>
+                        <span className="flex-1 text-sm font-medium text-neutral-200">{element}</span>
+                        <ChevronRight className={`h-4 w-4 text-neutral-500 transition-transform ${expandedConcreteSection === element ? 'rotate-90' : ''}`} />
+                      </button>
+                      {title === 'Concrete' && expandedConcreteSection === element && (
+                        <div className="space-y-4 border-t border-neutral-800 bg-neutral-950/70 px-4 py-4">
+                          <label className="block max-w-sm text-xs text-neutral-400">
+                            Concrete quantity
+                            <div className="mt-1 flex items-center gap-2">
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={manualConcreteQuantities[element] || ''}
+                                onChange={(event) => setManualConcreteQuantities((current) => ({ ...current, [element]: event.target.value }))}
+                                placeholder="Enter quantity"
+                                className="min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-900 px-3 py-2 font-mono text-neutral-100"
+                              />
+                              <span className="font-mono text-neutral-500">m³</span>
+                              <button
+                                type="button"
+                                disabled={!manualConcreteQuantities[element] || Number(manualConcreteQuantities[element]) <= 0}
+                                onClick={() => handleSaveManualConcreteQuantity(element)}
+                                className="rounded bg-cyan-500/15 px-3 py-2 font-medium text-cyan-200 transition-colors hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                Add to DPR
+                              </button>
+                            </div>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => onChooseConcreteFromDrawing?.(
+                              element,
+                              rccCategories[element],
+                              element === 'Beams' ? 'wall' : 'area'
+                            )}
+                            className="flex items-center gap-2 rounded border border-neutral-700 px-3 py-2 font-medium text-neutral-200 transition-colors hover:border-cyan-500/50 hover:bg-neutral-800"
+                          >
+                            <Ruler className="h-4 w-4 text-cyan-400" />
+                            Choose from drawing
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 flex flex-col h-full bg-neutral-950 overflow-hidden text-xs">

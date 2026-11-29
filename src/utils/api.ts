@@ -1,5 +1,5 @@
 import { Project } from '../types/project';
-import { getStoredProjects, saveProjects as saveToLocalStorage } from './storage';
+import { getStoredProjects, normalizeProjectDrawings, saveProjects as saveToLocalStorage, serializeProjects } from './storage';
 
 export async function fetchProjectsFromServer(): Promise<Project[] | null> {
   try {
@@ -7,7 +7,7 @@ export async function fetchProjectsFromServer(): Promise<Project[] | null> {
     if (!res.ok) return null;
     const json = await res.json();
     if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-      return json.data;
+      return normalizeProjectDrawings(json.data as Project[]);
     }
     return null;
   } catch (err) {
@@ -16,17 +16,29 @@ export async function fetchProjectsFromServer(): Promise<Project[] | null> {
   }
 }
 
-export async function syncProjectsToServer(projects: Project[]): Promise<boolean> {
+export async function syncProjectsToServer(
+  projects: Project[],
+  updater?: { name: string; role: string },
+  clientId?: string
+): Promise<boolean> {
   // Always update local cache first for zero-latency response
   saveToLocalStorage(projects);
 
   try {
+    const serializedProjects = serializeProjects(projects);
+    const updaterBlock = updater ? `,"updater":${JSON.stringify(updater)}` : '';
+    const clientBlock = clientId ? `,"clientId":${JSON.stringify(clientId)}` : '';
     const res = await fetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projects }),
+      body: `{"projects":${serializedProjects}${updaterBlock}${clientBlock}}`,
     });
-    return res.ok;
+    const result = await res.json() as { success?: boolean; error?: string };
+    if (!res.ok || result.success !== true) {
+      console.error('Could not sync projects to backend:', result.error || `HTTP ${res.status}`);
+      return false;
+    }
+    return true;
   } catch (err) {
     console.warn('Could not sync to backend server:', err);
     return false;

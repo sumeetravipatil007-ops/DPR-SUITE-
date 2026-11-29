@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Floor, Project } from '../../types/project';
+import { Floor, Project, ProjectWorkScopeKey, ProjectWorkScopeTotals, WorkArea } from '../../types/project';
 import { parseDxfString } from '../../utils/cadParser';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from '../../utils/sampleDxfDrawings';
+import { getWorkAreaFloors, initializeWorkAreaFloors, setWorkAreaFloors } from '../../utils/workAreaFloors';
 import {
   Building2,
   Edit2,
@@ -18,14 +19,41 @@ import {
 interface ProjectsManagerViewProps {
   projects: Project[];
   activeProjectId: string;
+  activeWorkArea: WorkArea;
   onSelectActiveProject: (projectId: string) => void;
   onSaveProjects: (projects: Project[]) => void;
   onNavigateToCad: (floorId?: string) => void;
 }
 
+const WORK_AREA_LABELS: Record<WorkArea, string> = {
+  rcc: 'RCC',
+  finishing: 'Finishing Work',
+  electrical: 'Electrical',
+  hvac: 'HVAC',
+};
+
+const WORK_SCOPE_FIELDS: { key: ProjectWorkScopeKey; label: string; unit: string }[] = [
+  { key: 'concrete', label: 'Total Concrete', unit: 'm³' },
+  { key: 'barsUsed', label: 'Total Reinforcement Bars', unit: 'kg' },
+  { key: 'brickwork', label: 'Total Brickwork', unit: 'm³' },
+  { key: 'plaster', label: 'Total Plastering', unit: 'm²' },
+  { key: 'shuttering', label: 'Total Shuttering', unit: 'm²' },
+  { key: 'flooring', label: 'Total Flooring', unit: 'm²' },
+];
+
+const getWorkScopeInputValues = (project?: Project): Record<ProjectWorkScopeKey, string> => ({
+  concrete: project?.workScopeTotals?.concrete?.toString() || '',
+  barsUsed: project?.workScopeTotals?.barsUsed?.toString() || '',
+  brickwork: project?.workScopeTotals?.brickwork?.toString() || '',
+  plaster: project?.workScopeTotals?.plaster?.toString() || '',
+  shuttering: project?.workScopeTotals?.shuttering?.toString() || '',
+  flooring: project?.workScopeTotals?.flooring?.toString() || '',
+});
+
 export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   projects,
   activeProjectId,
+  activeWorkArea,
   onSelectActiveProject,
   onSaveProjects,
   onNavigateToCad,
@@ -43,13 +71,15 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   const [projManager, setProjManager] = useState(currentProject?.projectManager || '');
   const [startDate, setStartDate] = useState(currentProject?.startDate || '');
   const [targetEndDate, setTargetEndDate] = useState(currentProject?.targetEndDate || '');
+  const [workScopeInputs, setWorkScopeInputs] = useState(() => getWorkScopeInputValues(currentProject));
+  const [workScopeError, setWorkScopeError] = useState('');
 
   // New Floor state
   const [isAddingFloor, setIsAddingFloor] = useState(false);
   const [newFloorLevel, setNewFloorLevel] = useState<number>(1);
   const [newFloorDirection, setNewFloorDirection] = useState<'positive' | 'negative' | 'ground'>('positive');
   const [newFloorHeight, setNewFloorHeight] = useState<number>(3.2);
-  const [selectedFloorId, setSelectedFloorId] = useState(currentProject?.floors[0]?.id || '');
+  const [selectedFloorId, setSelectedFloorId] = useState(currentProject ? getWorkAreaFloors(currentProject, activeWorkArea)[0]?.id || '' : '');
   const [isDeleteProjectConfirmOpen, setIsDeleteProjectConfirmOpen] = useState(false);
   const [floorBeingEdited, setFloorBeingEdited] = useState<Floor | null>(null);
   const [editFloorName, setEditFloorName] = useState('');
@@ -66,21 +96,40 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   const [npLocation, setNpLocation] = useState('');
   const [npClient, setNpClient] = useState('');
 
-  const orderedFloors = (currentProject?.floors || []).slice().sort((a, b) => a.levelNumber - b.levelNumber);
+  const currentWorkAreaFloors = currentProject ? getWorkAreaFloors(currentProject, activeWorkArea) : [];
+  const orderedFloors = currentWorkAreaFloors.slice().sort((a, b) => a.levelNumber - b.levelNumber);
   const selectedFloor = orderedFloors.find((floor) => floor.id === selectedFloorId) || orderedFloors[0];
 
   useEffect(() => {
+    setWorkScopeInputs(getWorkScopeInputValues(currentProject));
+    setWorkScopeError('');
+  }, [currentProject?.id, currentProject?.workScopeTotals]);
+
+  useEffect(() => {
     if (!currentProject) return;
-    if (!currentProject.floors.some((floor) => floor.id === selectedFloorId)) {
+    if (!currentWorkAreaFloors.some((floor) => floor.id === selectedFloorId)) {
       setSelectedFloorId(orderedFloors[0]?.id || '');
     }
-  }, [currentProject?.id, currentProject?.floors, selectedFloorId]);
+  }, [currentProject?.id, currentWorkAreaFloors, selectedFloorId]);
 
   // Handle Project Details Save
   const handleSaveProjectDetails = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentProject) return;
 
+    const workScopeTotals: ProjectWorkScopeTotals = {};
+    for (const { key } of WORK_SCOPE_FIELDS) {
+      const input = workScopeInputs[key].trim();
+      if (!input) continue;
+      const quantity = Number(input);
+      if (!Number.isFinite(quantity) || quantity < 0) {
+        setWorkScopeError('Enter a valid non-negative quantity for each full project quantity.');
+        return;
+      }
+      workScopeTotals[key] = quantity;
+    }
+
+    setWorkScopeError('');
     const updated = projects.map((p) => {
       if (p.id === currentProject.id) {
         return {
@@ -94,6 +143,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
           projectManager: projManager,
           startDate,
           targetEndDate,
+          workScopeTotals,
           updatedAt: new Date().toISOString(),
         };
       }
@@ -118,9 +168,9 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
       createdAt: new Date().toISOString(),
     };
 
-    const updatedFloors = [...currentProject.floors, newFloor];
+    const updatedFloors = [...currentWorkAreaFloors, newFloor];
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     onSaveProjects(updatedProjects);
@@ -130,7 +180,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
 
   const openAddFloor = (direction: 'positive' | 'negative') => {
     if (!currentProject) return;
-    const levels = currentProject.floors.map((floor) => floor.levelNumber);
+    const levels = currentWorkAreaFloors.map((floor) => floor.levelNumber);
     const nextLevel = direction === 'positive'
       ? Math.max(0, ...levels) + 1
       : Math.min(0, ...levels) - 1;
@@ -140,7 +190,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   };
 
   const openAddGroundFloor = () => {
-    if (!currentProject || currentProject.floors.some((floor) => floor.levelNumber === 0)) return;
+    if (!currentProject || currentWorkAreaFloors.some((floor) => floor.levelNumber === 0)) return;
     setNewFloorDirection('ground');
     setNewFloorLevel(0);
     setIsAddingFloor(true);
@@ -158,9 +208,9 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   const handleDeleteFloor = (floorId: string) => {
     if (!currentProject) return;
     if (confirm('Delete this floor and its elements?')) {
-      const updatedFloors = currentProject.floors.filter((f) => f.id !== floorId);
+      const updatedFloors = currentWorkAreaFloors.filter((f) => f.id !== floorId);
       const updatedProjects = projects.map((p) =>
-        p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+        p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
       );
       onSaveProjects(updatedProjects);
     }
@@ -182,22 +232,30 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
       setFloorEditError('Enter a floor name.');
       return;
     }
-    if (currentProject.floors.some((floor) => floor.id !== floorBeingEdited.id && floor.levelNumber === levelNumber)) {
+    if (currentWorkAreaFloors.some((floor) => floor.id !== floorBeingEdited.id && floor.levelNumber === levelNumber)) {
       setFloorEditError(`Level ${levelNumber > 0 ? '+' : ''}${levelNumber} is already in this project.`);
       return;
     }
 
-    const updatedFloors = currentProject.floors.map((floor) =>
+    const updatedFloors = currentWorkAreaFloors.map((floor) =>
       floor.id === floorBeingEdited.id
-        ? { ...floor, name: editFloorName.trim(), levelNumber, height: Number(editFloorHeight) || 3.0 }
+        ? {
+            ...floor,
+            name: editFloorName.trim(),
+            levelNumber,
+            height: Number(editFloorHeight) || 3.0,
+            elements: floor.elements.map((element) => ({ ...element, floorName: editFloorName.trim() })),
+          }
         : floor
     );
     const updatedRecords = currentProject.dprRecords.map((record) =>
-      record.floorId === floorBeingEdited.id ? { ...record, floorName: editFloorName.trim() } : record
+      record.workArea === activeWorkArea && record.floorId === floorBeingEdited.id
+        ? { ...record, floorName: editFloorName.trim() }
+        : record
     );
     const updatedProjects = projects.map((project) =>
       project.id === currentProject.id
-        ? { ...project, floors: updatedFloors, dprRecords: updatedRecords }
+        ? { ...setWorkAreaFloors(project, activeWorkArea, updatedFloors), dprRecords: updatedRecords }
         : project
     );
     onSaveProjects(updatedProjects);
@@ -225,11 +283,13 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
           alert('This DXF contains no readable drawing entities. The current drawing was not changed.');
           return;
         }
-        const updatedFloors = currentProject.floors.map((floor) =>
-          floor.id === selectedFloor.id ? { ...floor, drawing } : floor
+        const updatedFloors = currentWorkAreaFloors.map((floor) =>
+          floor.id === selectedFloor.id
+            ? { ...floor, drawingsByWorkArea: { ...floor.drawingsByWorkArea, [activeWorkArea]: drawing } }
+            : floor
         );
         const updatedProjects = projects.map((project) =>
-          project.id === currentProject.id ? { ...project, floors: updatedFloors } : project
+          project.id === currentProject.id ? setWorkAreaFloors(project, activeWorkArea, updatedFloors) : project
         );
         onSaveProjects(updatedProjects);
         setDrawingFileToReplace(null);
@@ -249,15 +309,15 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
     const fileName = type === 'arch' ? 'Floor_Architectural_Plan.dxf' : 'Floor_Structural_Framing.dxf';
     const drawing = parseDxfString(dxfString, fileName, 'm');
 
-    const updatedFloors = currentProject.floors.map((f) => {
+    const updatedFloors = currentWorkAreaFloors.map((f) => {
       if (f.id === floorId) {
-        return { ...f, drawing };
+        return { ...f, drawingsByWorkArea: { ...f.drawingsByWorkArea, [activeWorkArea]: drawing } };
       }
       return f;
     });
 
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     onSaveProjects(updatedProjects);
@@ -287,7 +347,9 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
           name: 'Ground Level',
           levelNumber: 0,
           height: 3.2,
-          drawing: parseDxfString(SAMPLE_ARCHITECTURAL_DXF, 'Architectural_Plan.dxf', 'm'),
+          drawingsByWorkArea: {
+            [activeWorkArea]: parseDxfString(SAMPLE_ARCHITECTURAL_DXF, 'Architectural_Plan.dxf', 'm'),
+          },
           elements: [],
           createdAt: new Date().toISOString(),
         },
@@ -297,7 +359,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    const updated = [newProj, ...projects];
+    const updated = [initializeWorkAreaFloors(newProj), ...projects];
     onSaveProjects(updated);
     onSelectActiveProject(newProj.id);
     setIsNewProjectModalOpen(false);
@@ -321,7 +383,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
             <h2 className="text-base font-semibold text-neutral-100">Project & Floor Hierarchy Management</h2>
           </div>
           <p className="text-xs text-neutral-400 mt-0.5">
-            Manage architectural drawing attachments, multi-floor levels, and project contract details.
+            Manage {WORK_AREA_LABELS[activeWorkArea]} floor levels and drawings independently from other work areas.
           </p>
         </div>
 
@@ -473,6 +535,40 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
                 </div>
               </div>
 
+              <section className="space-y-3 rounded-md border border-neutral-800 bg-neutral-950/60 p-4">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-300">
+                    Full Project Work Quantities
+                  </h3>
+                  <p className="mt-1 text-[11px] text-neutral-500">
+                    Enter the total scope for each work type. The dashboard compares DPR quantities completed against these totals.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {WORK_SCOPE_FIELDS.map(({ key, label, unit }) => (
+                    <label key={key} className="block text-neutral-400">
+                      {label} ({unit})
+                      <div className="mt-1 flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={workScopeInputs[key]}
+                          onChange={(event) => setWorkScopeInputs((current) => ({
+                            ...current,
+                            [key]: event.target.value,
+                          }))}
+                          placeholder="Enter full quantity"
+                          className="w-full px-3 py-1.5 bg-neutral-900 border border-neutral-800 rounded text-neutral-100 font-mono"
+                        />
+                        <span className="font-mono text-neutral-500">{unit}</span>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                {workScopeError && <p role="alert" className="text-xs text-rose-400">{workScopeError}</p>}
+              </section>
+
               <div className="flex justify-end pt-2">
                 <button
                   type="submit"
@@ -514,7 +610,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
             <div className="flex items-center gap-2">
               <Layers className="w-4 h-4 text-cyan-400" />
               <span className="font-semibold uppercase tracking-wider text-[11px] text-neutral-400">
-                Floor Levels & CAD Drawing Registry ({currentProject.floors.length} Floors)
+                Floor Levels & CAD Drawing Registry · {WORK_AREA_LABELS[activeWorkArea]} ({currentWorkAreaFloors.length} Floors)
               </span>
             </div>
 
@@ -530,7 +626,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
               <button
                 type="button"
                 onClick={openAddGroundFloor}
-                disabled={currentProject.floors.some((floor) => floor.levelNumber === 0)}
+                disabled={currentWorkAreaFloors.some((floor) => floor.levelNumber === 0)}
                 className="flex items-center gap-1.5 rounded border border-neutral-700 bg-neutral-800 px-3 py-1.5 font-medium text-neutral-300 transition-colors hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -630,9 +726,9 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
                   <div className="flex items-center gap-3 text-neutral-400 text-[11px]">
                     <span>{flr.elements.length} Identified Construction Elements</span>
                     <span>·</span>
-                    {flr.drawing ? (
+                    {flr.drawingsByWorkArea?.[activeWorkArea] ? (
                       <span className="text-cyan-400 font-mono">
-                        Drawing: {flr.drawing.fileName} ({flr.drawing.entities.length} entities)
+                        Drawing: {flr.drawingsByWorkArea[activeWorkArea].fileName} ({flr.drawingsByWorkArea[activeWorkArea].entities.length} entities)
                       </span>
                     ) : (
                       <span className="text-neutral-500">No CAD drawing attached</span>
@@ -690,7 +786,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
                     Open in CAD
                   </button>
 
-                  {currentProject.floors.length > 1 && (
+                  {currentWorkAreaFloors.length > 1 && (
                     <button
                       onClick={() => handleDeleteFloor(flr.id)}
                       className="p-1.5 text-neutral-500 hover:text-rose-400 rounded transition-colors"

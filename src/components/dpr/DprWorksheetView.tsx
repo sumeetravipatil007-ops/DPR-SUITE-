@@ -1,7 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { ConstructionActivityType, DPRRecord, FINISHING_ACTIVITY_SEQUENCE, Project } from '../../types/project';
-import { exportDprToCsv } from '../../utils/csvExport';
-import { generateDprPdf } from '../../utils/pdfExport';
+import { ConstructionActivityType, DPRRecord, FINISHING_ACTIVITY_SEQUENCE, Project, WorkArea } from '../../types/project';
 import {
   Calendar,
   Download,
@@ -21,16 +19,28 @@ import {
 
 interface DprWorksheetViewProps {
   project: Project;
+  workArea: WorkArea;
+  dateFilter: string;
+  onDateFilterChange: (date: string) => void;
   onUpdateDprRecords: (updatedRecords: DPRRecord[]) => void;
   onSelectFloor?: (floorId: string) => void;
 }
 
+const WORK_AREA_LABELS: Record<WorkArea, string> = {
+  rcc: 'RCC',
+  finishing: 'Finishing Work',
+  electrical: 'Electrical',
+  hvac: 'HVAC',
+};
+
 export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
   project,
+  workArea,
+  dateFilter,
+  onDateFilterChange,
   onUpdateDprRecords,
   onSelectFloor,
 }) => {
-  const [dateFilter, setDateFilter] = useState<string>('');
   const [floorFilter, setFloorFilter] = useState<string>('ALL');
   const [activityFilter, setActivityFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -47,11 +57,16 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
   const [newDate, setNewDate] = useState(new Date().toISOString().split('T')[0]);
   const [newFloorId, setNewFloorId] = useState(project.floors[0]?.id || '');
   const [newElementId, setNewElementId] = useState('');
+  const [newGridAxis, setNewGridAxis] = useState('');
   const [newElementName, setNewElementName] = useState('');
   const [newActivity, setNewActivity] = useState<ConstructionActivityType>('Brickwork');
   const [newQuantity, setNewQuantity] = useState<number>(1.0);
-  const [newUnit, setNewUnit] = useState<'m' | 'm²' | 'm³'>('m³');
+  const [newUnit, setNewUnit] = useState<'m' | 'm²' | 'm³' | 'kg'>('m³');
   const [newRemarks, setNewRemarks] = useState('');
+  const [gridAxisDrafts, setGridAxisDrafts] = useState<Record<string, string>>({});
+
+  const isRccWorksheet = workArea === 'rcc';
+  const tableColumnCount = isRccWorksheet ? 11 : 13;
 
   // Filtered Records
   const filteredRecords = useMemo(() => {
@@ -172,12 +187,14 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
     const newRecord: DPRRecord = {
       slNo: project.dprRecords.length + 1,
       id: `dpr_manual_${Date.now()}`,
+      workArea,
       date: newDate,
       projectId: project.id,
       projectName: project.name,
       floorId: chosenFloor?.id || 'flr_0',
       floorName: chosenFloor?.name || 'General Site',
-      elementId: newElementId.trim() || 'SITE-GEN',
+      elementId: isRccWorksheet ? `RCC-${Date.now()}` : newElementId.trim() || 'SITE-GEN',
+      gridAxis: isRccWorksheet ? newGridAxis.trim() : undefined,
       elementName: newElementName.trim() || `${newActivity} activity`,
       activity: newActivity,
       quantity: Number(newQuantity) || 0,
@@ -191,22 +208,39 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
     onUpdateDprRecords([newRecord, ...project.dprRecords]);
     setIsAddModalOpen(false);
     setNewElementId('');
+    setNewGridAxis('');
     setNewElementName('');
     setNewRemarks('');
   };
 
+  const handleSaveGridAxis = (recordId: string) => {
+    const updatedRecords = project.dprRecords.map((record) =>
+      record.id === recordId
+        ? { ...record, gridAxis: (gridAxisDrafts[recordId] ?? record.gridAxis ?? '').trim() }
+        : record
+    );
+    onUpdateDprRecords(updatedRecords);
+    setGridAxisDrafts((drafts) => {
+      const next = { ...drafts };
+      delete next[recordId];
+      return next;
+    });
+  };
+
   const handleExportPdf = () => {
-    generateDprPdf({
+    void import('../../utils/pdfExport').then(({ generateDprPdf }) => generateDprPdf({
       project,
       records: filteredRecords,
       reportTitle: 'DAILY PROGRESS REPORT (DPR) WORKSHEET',
       floorFilter: floorFilter === 'ALL' ? undefined : project.floors.find((f) => f.id === floorFilter)?.name,
       activityFilter: activityFilter === 'ALL' ? undefined : activityFilter,
-    });
+    }));
   };
 
   const handleExportCsv = () => {
-    exportDprToCsv(project, filteredRecords, 'DPR_Worksheet');
+    void import('../../utils/csvExport').then(({ exportDprToCsv }) =>
+      exportDprToCsv(project, filteredRecords, 'DPR_Worksheet')
+    );
   };
 
   const handleClearEntries = () => {
@@ -221,7 +255,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <FileSpreadsheet className="w-5 h-5 text-amber-400" />
-            <h2 className="text-base font-semibold text-neutral-100">Daily Progress Reporting (DPR) Worksheet</h2>
+            <h2 className="text-base font-semibold text-neutral-100">{WORK_AREA_LABELS[workArea]} · Daily Progress Reporting (DPR) Worksheet</h2>
           </div>
           <p className="text-xs text-neutral-400 mt-0.5">
             Project: <span className="text-neutral-200">{project.name}</span>
@@ -295,11 +329,11 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
             <input
               type="date"
               value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value)}
+              onChange={(e) => onDateFilterChange(e.target.value)}
               className="bg-transparent text-neutral-200 text-xs focus:outline-hidden cursor-pointer"
             />
             {dateFilter && (
-              <button onClick={() => setDateFilter('')} className="text-neutral-500 hover:text-neutral-300">
+              <button onClick={() => onDateFilterChange('')} className="text-neutral-500 hover:text-neutral-300">
                 <X className="w-3 h-3" />
               </button>
             )}
@@ -339,6 +373,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
               <option value="Flooring">Flooring / Screed (Legacy)</option>
               <option value="Concrete">Concrete</option>
               <option value="Slab Concrete">Slab Concrete</option>
+              <option value="Bars Used">Bars Used</option>
               <option value="Shuttering">Shuttering</option>
             </select>
           </div>
@@ -365,22 +400,24 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
               <th className="py-2.5 px-4 w-12 text-center">Sl.</th>
               <th className="py-2.5 px-3 w-28">Date</th>
               <th className="py-2.5 px-3 w-36">Floor</th>
-              <th className="py-2.5 px-3 w-28">Element ID</th>
+              {!isRccWorksheet && <th className="py-2.5 px-3 w-28">Element ID</th>}
               <th className="py-2.5 px-3">Element Description</th>
               <th className="py-2.5 px-3 w-32">Activity</th>
               <th className="py-2.5 px-3 w-24 text-right">Quantity</th>
               <th className="py-2.5 px-2 w-16 text-center">Unit</th>
-              <th className="py-2.5 px-3 w-28">Source</th>
-              <th className="py-2.5 px-3">Remarks</th>
+              <th className="py-2.5 px-3 w-28">{isRccWorksheet ? 'Grid-Axis' : 'Source'}</th>
+              <th className="py-2.5 px-3 w-32">Subcontractor</th>
+              {!isRccWorksheet && <th className="py-2.5 px-3">Remarks</th>}
               <th className="py-2.5 px-3 w-24">Status</th>
-              <th className="py-2.5 px-3 w-20 text-center">Actions</th>
+              {!isRccWorksheet && <th className="py-2.5 px-3 w-20 text-center">Actions</th>}
+              {isRccWorksheet && <th className="py-2.5 px-3">Remarks</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-neutral-800/60 font-mono text-xs">
             {filteredRecords.length === 0 ? (
               <tr>
-                <td colSpan={12} className="py-12 text-center text-neutral-500 font-sans">
-                  No DPR records match current filters. Use the CAD Drawing Viewport to calculate quantities or click Add Manual Entry.
+                <td colSpan={tableColumnCount} className="py-12 text-center text-neutral-500 font-sans">
+                  No DPR records match current filters. Use the Completed work takeoff to calculate quantities or click Add Manual Entry.
                 </td>
               </tr>
             ) : (
@@ -391,7 +428,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                   <React.Fragment key={rec.id}>
                   {isFirstInFloor && (
                     <tr className="bg-neutral-900/80 border-y border-neutral-800">
-                      <td colSpan={12} className="px-4 py-2 font-sans text-xs font-semibold text-cyan-300">
+                      <td colSpan={tableColumnCount} className="px-4 py-2 font-sans text-xs font-semibold text-cyan-300">
                         {floorName}<span className="ml-2 font-normal text-neutral-500">{floorEntryCount} {floorEntryCount === 1 ? 'entry' : 'entries'}</span>
                       </td>
                     </tr>
@@ -409,9 +446,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                       {rec.floorName}
                     </td>
 
-                    <td className="py-2.5 px-3 font-semibold text-cyan-400">
-                      {rec.elementId}
-                    </td>
+                    {!isRccWorksheet && <td className="py-2.5 px-3 font-semibold text-cyan-400">{rec.elementId}</td>}
 
                     <td className="py-2.5 px-3 text-neutral-200 font-sans truncate max-w-[200px]" title={rec.elementName}>
                       {rec.elementName}
@@ -442,12 +477,26 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                     </td>
 
                     <td className="py-2.5 px-3 font-sans">
-                      <span className="text-[11px] text-neutral-400">
-                        {rec.calculatedFromCad ? 'CAD Derived' : 'Site Input'}
-                      </span>
+                      {isRccWorksheet ? (
+                        <input
+                          type="text"
+                          aria-label={`Grid-Axis for ${rec.elementName}`}
+                          value={gridAxisDrafts[rec.id] ?? rec.gridAxis ?? ''}
+                          onChange={(event) => setGridAxisDrafts((drafts) => ({ ...drafts, [rec.id]: event.target.value }))}
+                          onBlur={() => handleSaveGridAxis(rec.id)}
+                          placeholder="e.g. A-1"
+                          className="w-24 rounded border border-neutral-700 bg-neutral-950 px-1.5 py-1 text-[11px] text-neutral-200 placeholder:text-neutral-600 focus:border-cyan-500 focus:outline-hidden"
+                        />
+                      ) : (
+                        <span className="text-[11px] text-neutral-400">{rec.calculatedFromCad ? 'CAD Derived' : 'Site Input'}</span>
+                      )}
                     </td>
 
-                    <td className="py-2.5 px-3 font-sans text-neutral-400 truncate max-w-[220px]" title={rec.remarks}>
+                    <td className="py-2.5 px-3 font-sans text-neutral-300">
+                      {rec.subcontractorName || '-'}
+                    </td>
+
+                    {!isRccWorksheet && <td className="py-2.5 px-3 font-sans text-neutral-400 truncate max-w-[220px]" title={rec.remarks}>
                       {isEditing ? (
                         <input
                           type="text"
@@ -458,7 +507,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                       ) : (
                         rec.remarks || '-'
                       )}
-                    </td>
+                    </td>}
 
                     <td className="py-2.5 px-3 font-sans">
                       {isEditing ? (
@@ -479,7 +528,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                       )}
                     </td>
 
-                    <td className="py-2.5 px-3 text-center">
+                    {!isRccWorksheet && <td className="py-2.5 px-3 text-center">
                       <div className="flex items-center justify-center gap-1.5">
                         {isEditing ? (
                           <>
@@ -517,7 +566,12 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                           </>
                         )}
                       </div>
-                    </td>
+                    </td>}
+                    {isRccWorksheet && (
+                      <td className="py-2.5 px-3 font-sans text-neutral-400 truncate max-w-[220px]" title={rec.remarks}>
+                        {rec.remarks || '-'}
+                      </td>
+                    )}
                   </tr>
                   </React.Fragment>
                 );
@@ -534,7 +588,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
               <h3 className="text-sm font-semibold text-neutral-100">Clear DPR Worksheet Entries?</h3>
             </div>
             <div className="space-y-4 p-5 text-xs text-neutral-300">
-              <p>This will permanently remove all {project.dprRecords.length} DPR records for {project.name}. Floors, drawings, and construction elements will remain.</p>
+              <p>This will permanently remove all {project.dprRecords.length} {WORK_AREA_LABELS[workArea]} DPR records for {project.name}. Records for the other work areas will remain.</p>
               <div className="flex justify-end gap-2 border-t border-neutral-800 pt-3">
                 <button type="button" onClick={() => setIsClearConfirmOpen(false)} className="rounded px-3 py-2 text-neutral-300 hover:bg-neutral-800">Cancel</button>
                 <button type="button" onClick={handleClearEntries} className="rounded bg-rose-500 px-3 py-2 font-semibold text-white hover:bg-rose-400">Delete all entries</button>
@@ -585,13 +639,13 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-neutral-400 mb-1">Element ID</label>
+                  <label className="block text-neutral-400 mb-1">{isRccWorksheet ? 'Grid-Axis' : 'Element ID'}</label>
                   <input
                     type="text"
                     required
-                    placeholder="e.g. WAL-EXT-05"
-                    value={newElementId}
-                    onChange={(e) => setNewElementId(e.target.value)}
+                    placeholder={isRccWorksheet ? 'e.g. A-1' : 'e.g. WAL-EXT-05'}
+                    value={isRccWorksheet ? newGridAxis : newElementId}
+                    onChange={(e) => isRccWorksheet ? setNewGridAxis(e.target.value) : setNewElementId(e.target.value)}
                     className="w-full px-3 py-1.5 bg-neutral-950 border border-neutral-800 rounded text-neutral-200 font-mono"
                   />
                 </div>
@@ -604,6 +658,8 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                       setNewActivity(act);
                       if (act === 'Concrete' || act === 'Slab Concrete' || act === 'Brickwork') {
                         setNewUnit('m³');
+                      } else if (act === 'Bars Used') {
+                        setNewUnit('kg');
                       } else if (act === 'Door and Window Fixing') {
                         setNewUnit('m');
                       } else {
@@ -620,6 +676,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                     <option value="Flooring">Flooring / Screed (Legacy)</option>
                     <option value="Concrete">Concrete</option>
                     <option value="Slab Concrete">Slab Concrete</option>
+                    <option value="Bars Used">Bars Used</option>
                     <option value="Shuttering">Shuttering</option>
                   </select>
                 </div>
@@ -655,9 +712,15 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                     onChange={(e) => setNewUnit(e.target.value as any)}
                     className="w-full px-3 py-1.5 bg-neutral-950 border border-neutral-800 rounded text-neutral-200 font-mono"
                   >
-                    <option value="m³">m³ (Cubic Meters)</option>
-                    <option value="m²">m² (Square Meters)</option>
-                    <option value="m">m (Linear Meters)</option>
+                    {newActivity === 'Bars Used' ? (
+                      <option value="kg">kg (Kilograms)</option>
+                    ) : (
+                      <>
+                        <option value="m³">m³ (Cubic Meters)</option>
+                        <option value="m²">m² (Square Meters)</option>
+                        <option value="m">m (Linear Meters)</option>
+                      </>
+                    )}
                   </select>
                 </div>
               </div>

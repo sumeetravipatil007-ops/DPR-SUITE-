@@ -48,7 +48,7 @@ export const Header: React.FC<HeaderProps> = ({
             activeView === 'cad' ? 'text-cyan-400 font-semibold' : ''
           }`}
         >
-          CAD Viewport
+          Completed work takeoff
         </button>
         <button
           onClick={() => onNavigate('calculator')}

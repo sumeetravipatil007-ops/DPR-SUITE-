@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { CadEntity, DrawingUnit } from '../../types/cad';
 import { ConstructionElement, ElementCategory } from '../../types/project';
 import { inferCadElementCategory } from '../../utils/cadClassification';
-import { Layers, Ruler, Tag, X, Check } from 'lucide-react';
+import { Layers, Ruler, Tag, X, Check, Trash2 } from 'lucide-react';
 
 interface ElementClassificationModalProps {
   isOpen: boolean;
@@ -15,6 +15,7 @@ interface ElementClassificationModalProps {
   unitScaleFactor: number;
   existingElement?: ConstructionElement | null;
   onSaveElement: (element: ConstructionElement) => void;
+  onDeleteElement?: (elementId: string) => void;
 }
 
 export const ElementClassificationModal: React.FC<ElementClassificationModalProps> = ({
@@ -28,6 +29,7 @@ export const ElementClassificationModal: React.FC<ElementClassificationModalProp
   unitScaleFactor,
   existingElement,
   onSaveElement,
+  onDeleteElement,
 }) => {
   const [category, setCategory] = useState<ElementCategory>('Wall');
   const [elementId, setElementId] = useState('');
@@ -376,21 +378,40 @@ export const ElementClassificationModal: React.FC<ElementClassificationModalProp
           </div>
 
           {/* Actions */}
-          <div className="flex items-center justify-end gap-3 pt-3 border-t border-neutral-800">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-neutral-400 hover:text-neutral-200 transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-neutral-950 bg-cyan-400 hover:bg-cyan-300 rounded-md transition-colors"
-            >
-              <Check className="w-4 h-4" />
-              <span>{existingElement ? 'Update Element' : 'Save Construction Element'}</span>
-            </button>
+          <div className="flex items-center justify-between gap-3 pt-3 border-t border-neutral-800">
+            {existingElement && onDeleteElement ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm(`Delete ${existingElement.id} (${existingElement.name})?`)) {
+                    onDeleteElement(existingElement.id);
+                    onClose();
+                  }
+                }}
+                className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-rose-300 border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 rounded-md transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete</span>
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-xs font-medium text-neutral-400 hover:text-neutral-200 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-neutral-950 bg-cyan-400 hover:bg-cyan-300 rounded-md transition-colors"
+              >
+                <Check className="w-4 h-4" />
+                <span>{existingElement ? 'Update Element' : 'Save Construction Element'}</span>
+              </button>
+            </div>
           </div>
         </form>
       </div>

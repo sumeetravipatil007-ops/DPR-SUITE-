@@ -122,6 +122,7 @@ export function generateDprPdf(options: PdfExportOptions): void {
     rec.quantity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
     rec.unit,
     rec.calculatedFromCad ? 'CAD Derived' : 'Site Manual',
+    rec.subcontractorName || '-',
     rec.remarks || '-',
     rec.status,
   ]);
@@ -138,6 +139,7 @@ export function generateDprPdf(options: PdfExportOptions): void {
       'Quantity',
       'Unit',
       'Source',
+      'Subcontractor',
       'Engineer Remarks',
       'Status',
     ]],
@@ -164,8 +166,9 @@ export function generateDprPdf(options: PdfExportOptions): void {
       6: { cellWidth: 18, halign: 'right', fontStyle: 'bold' },
       7: { cellWidth: 12, halign: 'center' },
       8: { cellWidth: 20, halign: 'center' },
-      9: { cellWidth: 'auto' },
-      10: { cellWidth: 20, halign: 'center' },
+      9: { cellWidth: 28 },
+      10: { cellWidth: 'auto' },
+      11: { cellWidth: 20, halign: 'center' },
     },
     alternateRowStyles: {
       fillColor: [248, 250, 252],

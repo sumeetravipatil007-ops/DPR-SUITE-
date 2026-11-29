@@ -2,19 +2,24 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {
   CadDrawingData,
   CadEntity,
+  CadPoint,
   DrawingUnit,
 } from './types/cad';
 import {
   CadTakeoffDraft,
+  BlockworkProgress,
   ConstructionActivityType,
   ConstructionElement,
   DPRRecord,
   Floor,
   Project,
+  RectificationTicket,
+  WipMarker,
 } from './types/project';
 import {
   getActiveProjectId,
   getStoredProjects,
+  normalizeProjectDrawings,
   saveProjects,
   setActiveProjectId as storeActiveProjectId,
 } from './utils/storage';
@@ -22,43 +27,158 @@ import { fetchProjectsFromServer, syncProjectsToServer } from './utils/api';
 import { parseDxfString } from './utils/cadParser';
 import { suggestLayerColor } from './utils/dxfColors';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from './utils/sampleDxfDrawings';
-import { generateDprPdf } from './utils/pdfExport';
 import { calculateElementQuantity } from './utils/quantityCalculator';
+import { getBoqScopeTotals, getLoggedWallEntityIdsByActivity } from './utils/dprMetrics';
+import { getWorkAreaFloors, setWorkAreaFloors } from './utils/workAreaFloors';
+import { buildSpatialIndex } from './utils/cadGeometry';
+import { getUnexpiredWipMarkers, WIP_MARKER_TTL_MS } from './utils/wipMarkers';
 
-import { Header } from './components/layout/Header';
-import { Sidebar } from './components/layout/Sidebar';
-import { CadViewport, CadViewportApi } from './components/cad/CadViewport';
+import { Sidebar, type AppView, type WorkArea } from './components/layout/Sidebar';
+import { CadViewport, CadViewportApi, WIP_ACTIVITY_OPTIONS } from './components/cad/CadViewport';
 import { CadTakeoffModal } from './components/cad/CadTakeoffModal';
 import { CadLayersPanel } from './components/cad/CadLayersPanel';
-import { PropertiesSidebar } from './components/panels/PropertiesSidebar';
 import { ElementClassificationModal } from './components/cad/ElementClassificationModal';
 import { DwgConverterHelpModal } from './components/modals/DwgConverterHelpModal';
+import { SharedFolderModal } from './components/modals/SharedFolderModal';
 import { SmartScanModal } from './components/cad/SmartScanModal';
 import { DprWorksheetView } from './components/dpr/DprWorksheetView';
 import { QuantityCalculatorView } from './components/calculator/QuantityCalculatorView';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { ProjectsManagerView } from './components/projects/ProjectsManagerView';
+import { BoqView } from './components/projects/BoqView';
 import { ReportsView } from './components/reports/ReportsView';
+import { DprCalendarView } from './components/dpr/DprCalendarView';
+import { RectificationView } from './components/rectification/RectificationView';
+import { RaiseTicketModal } from './components/rectification/RaiseTicketModal';
+import { parseExtractorFile, mapExtractorSummaryToProjectScope, type ExtractorSummaryData } from './utils/extractorImport';
+import { User } from './types/auth';
+import { getStoredAuth, clearStoredAuth, verifyCurrentSession } from './utils/auth';
+import { LoginModal } from './components/auth/LoginModal';
+import { UserProfileWidget } from './components/auth/UserProfileWidget';
 
-import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2 } from 'lucide-react';
+
+const getTodayDateKey = () => {
+  const today = new Date();
+  const month = String(today.getMonth() + 1).padStart(2, '0');
+  const day = String(today.getDate()).padStart(2, '0');
+  return `${today.getFullYear()}-${month}-${day}`;
+};
 
 export default function App() {
   // Projects State
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [activeFloorId, setActiveFloorId] = useState<string>('');
-  const [activeView, setActiveView] = useState<
-    'dashboard' | 'cad' | 'calculator' | 'dpr' | 'projects' | 'reports'
-  >(() => {
-    const savedView = sessionStorage.getItem('dpr_active_view');
-    return savedView === 'dashboard' || savedView === 'cad' || savedView === 'calculator' || savedView === 'dpr' || savedView === 'projects' || savedView === 'reports'
-      ? savedView
-      : 'cad';
+  const [activeView, setActiveView] = useState<AppView>('dashboard');
+  const [activeWorkArea, setActiveWorkArea] = useState<WorkArea>(() => {
+    const savedWorkArea = sessionStorage.getItem('dpr_active_work_area');
+    return savedWorkArea === 'rcc' || savedWorkArea === 'finishing' || savedWorkArea === 'electrical' || savedWorkArea === 'hvac'
+      ? savedWorkArea
+      : 'finishing';
   });
+  const [dprDateFilter, setDprDateFilter] = useState(getTodayDateKey);
+  const [extractorFiles, setExtractorFiles] = useState<File[]>([]);
+  const [extractorData, setExtractorData] = useState<ExtractorSummaryData | null>(null);
+  const [extractorStatus, setExtractorStatus] = useState('Waiting for extractor folder');
+  const hasLocalProjectChanges = useRef(false);
+
+  const currentProject = useMemo(() => {
+    return projects.find((p) => p.id === activeProjectId) || projects[0] || null;
+  }, [projects, activeProjectId]);
+
+  const applyExtractorImportToProject = useCallback(async (summary: ExtractorSummaryData) => {
+    if (!currentProject) return;
+
+    const mappedScope = mapExtractorSummaryToProjectScope(summary);
+    const updatedProjects = projects.map((project) => {
+      if (project.id !== currentProject.id) return project;
+      return {
+        ...project,
+        workScopeTotals: {
+          ...project.workScopeTotals,
+          concrete: mappedScope.concrete ?? project.workScopeTotals?.concrete,
+          barsUsed: mappedScope.barsUsed ?? project.workScopeTotals?.barsUsed,
+          shuttering: mappedScope.shuttering ?? project.workScopeTotals?.shuttering,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    hasLocalProjectChanges.current = true;
+    setProjects(updatedProjects);
+    await syncProjectsToServer(updatedProjects);
+    setExtractorStatus(`Imported from ${summary.projectName || 'StructoBBS'} successfully`);
+  }, [currentProject, projects]);
+
+  const loadExtractorFiles = useCallback(async (nextFiles: File[]) => {
+    setExtractorFiles(nextFiles);
+
+    const dataFiles = nextFiles.filter((file) => file.name.toLowerCase().endsWith('.json') || file.name.toLowerCase().endsWith('.csv'));
+    const preferred = dataFiles.find((file) => file.name.toLowerCase() === 'latest_bbs_takeoff.json')
+      ?? dataFiles.find((file) => file.webkitRelativePath.toLowerCase().endsWith('/outputs/latest_bbs_takeoff.json'))
+      ?? dataFiles.find((file) => file.name.toLowerCase().endsWith('.json'))
+      ?? dataFiles.find((file) => file.name.toLowerCase().endsWith('.csv'))
+      ?? null;
+
+    if (!preferred) {
+      setExtractorData(null);
+      setExtractorStatus('No valid extractor output found in this folder');
+      return null;
+    }
+
+    const parsed = await parseExtractorFile(preferred);
+    if (!parsed) {
+      setExtractorData(null);
+      setExtractorStatus('Selected file could not be parsed as an extractor output');
+      return null;
+    }
+
+    setExtractorData(parsed);
+    setExtractorStatus(`Loaded ${parsed.projectName || preferred.name}`);
+    return parsed;
+  }, []);
+
+  const handleExtractorFiles = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
+    void loadExtractorFiles(Array.from(event.target.files ?? []));
+    event.target.value = '';
+  }, [loadExtractorFiles]);
+
+  const handleSharedFolderSelection = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const nextFiles = Array.from(event.target.files ?? []);
+    setSharedFiles(nextFiles);
+
+    const fileList = nextFiles.filter((file) => file.name.toLowerCase().endsWith('.json') || file.name.toLowerCase().endsWith('.csv'));
+    const sourceFolderName = nextFiles[0]?.webkitRelativePath?.split('/')[0] || 'Shared Folder';
+    setSharedFolderName(sourceFolderName);
+
+    const parsed = fileList.length ? await loadExtractorFiles(nextFiles) : null;
+    setSharedFolderSummary(parsed ? parsed.raw?.summary || parsed.raw || parsed : null);
+  };
 
   useEffect(() => {
     sessionStorage.setItem('dpr_active_view', activeView);
   }, [activeView]);
+
+  useEffect(() => {
+    sessionStorage.setItem('dpr_active_work_area', activeWorkArea);
+  }, [activeWorkArea]);
+
+  const handleNavigateToWorkArea = (workArea: WorkArea, view: 'cad' | 'calculator' | 'dpr' | 'projects' | 'reports' | 'calendar') => {
+    if (currentProject) {
+      const floors = getWorkAreaFloors(currentProject, workArea);
+      const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${currentProject.id}_${workArea}`);
+      setActiveFloorId(floors.find((floor) => floor.id === savedFloorId)?.id || floors[0]?.id || '');
+    }
+    if (view === 'dpr') setDprDateFilter(getTodayDateKey());
+    setActiveWorkArea(workArea);
+    setActiveView(view);
+    setSelectedEntity(null);
+    setSelectedWallBoundary([]);
+    setSelectedLayer(undefined);
+    setCadTakeoffDraft(null);
+    setRccTakeoffPreset(null);
+  };
 
   // CAD Selection State
   const [selectedEntity, setSelectedEntity] = useState<CadEntity | null>(null);
@@ -70,68 +190,309 @@ export default function App() {
   const [isClassifyModalOpen, setIsClassifyModalOpen] = useState(false);
   const [elementToEdit, setElementToEdit] = useState<ConstructionElement | null>(null);
   const [isDwgGuideOpen, setIsDwgGuideOpen] = useState(false);
+  const [isSharedFolderModalOpen, setIsSharedFolderModalOpen] = useState(false);
   const [isSmartScanModalOpen, setIsSmartScanModalOpen] = useState(false);
   const [cadTakeoffDraft, setCadTakeoffDraft] = useState<CadTakeoffDraft | null>(null);
+  const [sharedFolderName, setSharedFolderName] = useState('');
+  const [sharedFiles, setSharedFiles] = useState<File[]>([]);
+  const [sharedFolderSummary, setSharedFolderSummary] = useState<Record<string, any> | null>(null);
+  const [rccTakeoffPreset, setRccTakeoffPreset] = useState<{ category: string; elementCategory: ConstructionElement['category']; mode: 'wall' | 'area' } | null>(null);
 
   // Bottom Tray State (Collapsible)
   const [isBottomTrayExpanded, setIsBottomTrayExpanded] = useState(false);
   const [isLayersPanelVisible, setIsLayersPanelVisible] = useState(false);
+  const [isNavigationPanelVisible, setIsNavigationPanelVisible] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  // Load Initial Projects (Local + Server Sync)
+  // Rectification & Quality Snagging State
+  const [isRaiseTicketModalOpen, setIsRaiseTicketModalOpen] = useState(false);
+  const [rectificationTargetActivity, setRectificationTargetActivity] = useState<string | null>(null);
+  // Stores the takeoff draft when the user finishes wall/area selection in rectification mode
+  const [rectificationDraft, setRectificationDraft] = useState<CadTakeoffDraft | null>(null);
+  // When set, tells CadViewport to immediately open the takeoff mode picker
+  const [rectificationTakeoffMode, setRectificationTakeoffMode] = useState<'wall_takeoff' | 'area_takeoff' | null>(null);
+
+  // Viewport Sub-Mode: 'completed_takeoff' (Completed work takeoff) vs 'wip_viewport' (Work in Progress Viewport)
+  const [cadViewportMode, setCadViewportMode] = useState<'completed_takeoff' | 'wip_viewport'>('completed_takeoff');
+  const [selectedWipActivity, setSelectedWipActivity] = useState<ConstructionActivityType | string>('Brickwork');
+
+  const handleUpdateWipMarkers = useCallback((markers: WipMarker[]) => {
+    if (!currentProject) return;
+    const updatedProjects = projects.map((p) =>
+      p.id === currentProject.id
+        ? { ...p, wipMarkers: getUnexpiredWipMarkers(markers), updatedAt: new Date().toISOString() }
+        : p
+    );
+    updateProjectsState(updatedProjects);
+  }, [currentProject, projects]);
+
   useEffect(() => {
-    const loadedProjects = getStoredProjects();
-    setProjects(loadedProjects);
+    const markers = currentProject?.wipMarkers;
+    if (!currentProject || !markers?.length) return;
 
-    const activeId = getActiveProjectId() || loadedProjects[0]?.id || '';
-    setActiveProjectId(activeId);
-
-    const currentProj = loadedProjects.find((p) => p.id === activeId) || loadedProjects[0];
-    if (currentProj && currentProj.floors.length > 0) {
-      setActiveFloorId(currentProj.floors[0].id);
+    const now = Date.now();
+    const unexpiredMarkers = getUnexpiredWipMarkers(markers, now);
+    if (unexpiredMarkers.length !== markers.length) {
+      handleUpdateWipMarkers(unexpiredMarkers);
+      return;
     }
 
-    // Attempt to sync from backend Express server
-    fetchProjectsFromServer().then((serverProjects) => {
-      if (serverProjects && serverProjects.length > 0) {
-        setProjects(serverProjects);
-        saveProjects(serverProjects);
-      } else if (loadedProjects.length > 0) {
-        // Seed server with initial project data
-        syncProjectsToServer(loadedProjects);
+    const nextExpiry = Math.min(
+      ...markers.map((marker) => Date.parse(marker.createdAt) + WIP_MARKER_TTL_MS)
+    );
+    if (!Number.isFinite(nextExpiry)) {
+      handleUpdateWipMarkers([]);
+      return;
+    }
+
+    const timeout = window.setTimeout(() => {
+      handleUpdateWipMarkers(getUnexpiredWipMarkers(currentProject.wipMarkers || []));
+    }, Math.max(0, nextExpiry - now));
+    return () => window.clearTimeout(timeout);
+  }, [currentProject, handleUpdateWipMarkers]);
+
+  // User Authentication & Multi-Engineer State
+  const [currentUser, setCurrentUser] = useState<User | null>(() => getStoredAuth()?.user || null);
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(() => !getStoredAuth()?.user);
+
+  useEffect(() => {
+    verifyCurrentSession().then((user) => {
+      if (user) {
+        setCurrentUser(user);
       }
     });
   }, []);
 
-  // Save projects to storage and backend API
+  const handleLoginSuccess = (user: User) => {
+    setCurrentUser(user);
+    setIsLoginModalOpen(false);
+    // After login: always load authoritative project list from server
+    // so a new device immediately shows the same projects as everyone else.
+    hasLocalProjectChanges.current = false;
+    fetchProjectsFromServer().then((serverProjects) => {
+      if (serverProjects && serverProjects.length > 0) {
+        const normalized = normalizeProjectDrawings(serverProjects);
+        saveProjects(normalized);
+        setProjects(normalized);
+        const firstId = normalized[0]?.id || '';
+        setActiveProjectId(firstId);
+        storeActiveProjectId(firstId);
+        const firstProj = normalized[0];
+        if (firstProj) {
+          const floors = getWorkAreaFloors(firstProj, activeWorkArea);
+          setActiveFloorId(floors[0]?.id || '');
+        }
+      }
+    });
+  };
+
+  const handleLogout = () => {
+    clearStoredAuth();
+    setCurrentUser(null);
+    setIsLoginModalOpen(true);
+  };
+
+  // Real-Time Multi-Engineer Live Sync State
+  const [isLiveSyncConnected, setIsLiveSyncConnected] = useState(false);
+  const [onlineEngineersCount, setOnlineEngineersCount] = useState(1);
+  const [onlineEngineers, setOnlineEngineers] = useState<{ id: string; name: string; role?: string }[]>([]);
+  const [liveSyncNotification, setLiveSyncNotification] = useState<{ message: string; timestamp: string } | null>(null);
+  const liveClientIdRef = useRef<string>('');
+
+  // SSE Real-Time Sync Listener
+  useEffect(() => {
+    let eventSource: EventSource | null = null;
+    let reconnectTimer: any = null;
+
+    const connectLiveSync = () => {
+      const userParams = currentUser
+        ? `?userName=${encodeURIComponent(currentUser.name)}&userRole=${encodeURIComponent(currentUser.role)}`
+        : '';
+      eventSource = new EventSource(`/api/sync/events${userParams}`);
+
+      eventSource.addEventListener('CONNECTED', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          liveClientIdRef.current = data.clientId;
+          setIsLiveSyncConnected(true);
+        } catch {}
+      });
+
+      eventSource.addEventListener('ENGINEERS_ONLINE', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (Array.isArray(data.engineers)) {
+            setOnlineEngineers(data.engineers);
+          }
+          setOnlineEngineersCount(data.count || 1);
+        } catch {}
+      });
+
+      eventSource.addEventListener('PROJECT_UPDATED', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (Array.isArray(data.projects) && data.projects.length > 0) {
+            const normalized = normalizeProjectDrawings(data.projects);
+            saveProjects(normalized);
+            setProjects(normalized);
+            const updaterName = data.updater?.name || 'A site engineer';
+            setLiveSyncNotification({
+              message: `Live update from ${updaterName}`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            });
+            setTimeout(() => setLiveSyncNotification(null), 5000);
+          }
+        } catch (err) {
+          console.error('Error handling live sync event:', err);
+        }
+      });
+
+      eventSource.onerror = () => {
+        setIsLiveSyncConnected(false);
+        eventSource?.close();
+        reconnectTimer = setTimeout(connectLiveSync, 4000);
+      };
+    };
+
+    connectLiveSync();
+
+    return () => {
+      eventSource?.close();
+      clearTimeout(reconnectTimer);
+    };
+  }, [currentUser]);
+
+  // Load Initial Projects — Server is always the source of truth.
+  // Local storage is only a cache / offline fallback.
+  useEffect(() => {
+    // Step 1: Show cached local data immediately so the UI is not blank.
+    // But only use it as a placeholder — do NOT push it to the server.
+    const cachedProjects = (() => {
+      try {
+        const raw = localStorage.getItem('dpr_cad_construction_projects_v2');
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || parsed.length === 0) return null;
+        return normalizeProjectDrawings(parsed as Project[]);
+      } catch { return null; }
+    })();
+
+    if (cachedProjects && cachedProjects.length > 0) {
+      setProjects(cachedProjects);
+      const cachedActiveId = localStorage.getItem('dpr_cad_active_project_id') || cachedProjects[0]?.id || '';
+      setActiveProjectId(cachedActiveId);
+      const cachedProj = cachedProjects.find((p) => p.id === cachedActiveId) || cachedProjects[0];
+      if (cachedProj) {
+        const floors = getWorkAreaFloors(cachedProj, activeWorkArea);
+        if (floors.length > 0) {
+          const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${cachedProj.id}_${activeWorkArea}`);
+          const savedFloor = floors.find((floor) => floor.id === savedFloorId);
+          setActiveFloorId(savedFloor?.id || floors[0].id);
+        }
+      }
+    }
+
+    // Step 2: Fetch from server — this is ALWAYS authoritative.
+    // Never block this with hasLocalProjectChanges.
+    fetchProjectsFromServer().then((serverProjects) => {
+      if (serverProjects && serverProjects.length > 0) {
+        // Server has real data → use it, overwriting any stale local cache.
+        const activeIdFromCache = localStorage.getItem('dpr_cad_active_project_id') || serverProjects[0]?.id || '';
+        const serverActiveProject = serverProjects.find((p) => p.id === activeIdFromCache);
+        setProjects(serverProjects);
+        saveProjects(serverProjects); // refresh local cache with authoritative data
+        // Restore active project/floor from server data
+        const resolvedActiveId = serverActiveProject ? activeIdFromCache : serverProjects[0]?.id || '';
+        setActiveProjectId(resolvedActiveId);
+        storeActiveProjectId(resolvedActiveId);
+        setActiveFloorId((selectedFloorId) => {
+          const targetProject = serverProjects.find((p) => p.id === resolvedActiveId) || serverProjects[0];
+          const serverFloors = targetProject ? getWorkAreaFloors(targetProject, activeWorkArea) : [];
+          if (serverFloors.some((f) => f.id === selectedFloorId)) return selectedFloorId;
+          const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${resolvedActiveId}_${activeWorkArea}`);
+          return serverFloors.find((f) => f.id === savedFloorId)?.id || serverFloors[0]?.id || selectedFloorId;
+        });
+        // Server sync is fresh — reset the local-changes guard so SSE updates are accepted
+        hasLocalProjectChanges.current = false;
+      } else if (!cachedProjects || cachedProjects.length === 0) {
+        // Server AND local are both empty → very first ever run on a fresh install.
+        // Create the seed project locally and push it to the server once.
+        const initial = getStoredProjects(); // creates + saves seed locally
+        setProjects(initial);
+        setActiveProjectId(initial[0]?.id || '');
+        syncProjectsToServer(initial);
+      }
+      // If server is empty but we have local projects, do NOT push local to server.
+      // The server being empty on a new device means we simply wait for the engineer
+      // who has the real data to come online and push — or they should re-login.
+    });
+  }, []);
+
+  // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = (updated: Project[]) => {
+    hasLocalProjectChanges.current = true;
     setProjects(updated);
-    syncProjectsToServer(updated);
+    syncProjectsToServer(
+      updated,
+      currentUser ? { name: currentUser.name, role: currentUser.role } : undefined,
+      liveClientIdRef.current
+    );
   };
 
   const handleSelectActiveProject = (id: string) => {
     setActiveProjectId(id);
     storeActiveProjectId(id);
     const p = projects.find((proj) => proj.id === id);
-    if (p && p.floors.length > 0) {
-      setActiveFloorId(p.floors[0].id);
+    if (p) {
+      setActiveFloorId(getWorkAreaFloors(p, activeWorkArea)[0]?.id || '');
     }
     setSelectedEntity(null);
   };
 
   // Active Project & Active Floor
-  const currentProject = useMemo(() => {
-    return projects.find((p) => p.id === activeProjectId) || projects[0] || null;
-  }, [projects, activeProjectId]);
+  const activeWorkAreaRecords = currentProject?.dprRecords.filter(
+    (record) => record.workArea === activeWorkArea
+  ) || [];
+  const activeWorkAreaFloors = currentProject ? getWorkAreaFloors(currentProject, activeWorkArea) : [];
 
   const activeFloor = useMemo(() => {
     if (!currentProject) return null;
-    return currentProject.floors.find((f) => f.id === activeFloorId) || currentProject.floors[0] || null;
-  }, [currentProject, activeFloorId]);
+    const floors = getWorkAreaFloors(currentProject, activeWorkArea);
+    const savedFloorName = sessionStorage.getItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`);
+    return (
+      floors.find((f) => f.id === activeFloorId) ||
+      floors.find((f) => f.id.split('__')[0] === activeFloorId.split('__')[0]) ||
+      (savedFloorName ? floors.find((f) => f.name.toLowerCase() === savedFloorName.toLowerCase()) : null) ||
+      floors[0] ||
+      null
+    );
+  }, [currentProject, activeFloorId, activeWorkArea]);
+
+  useEffect(() => {
+    if (currentProject && activeFloor) {
+      sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, activeFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, activeFloor.name);
+      if (activeFloorId !== activeFloor.id) {
+        setActiveFloorId(activeFloor.id);
+      }
+    }
+  }, [currentProject, activeFloor, activeFloorId, activeWorkArea]);
+
+  const unexpiredProjectWipMarkers = useMemo(
+    () => getUnexpiredWipMarkers(currentProject?.wipMarkers || []),
+    [currentProject?.wipMarkers]
+  );
+  const activeFloorWipCount = useMemo(() => {
+    if (!activeFloor) return 0;
+    return unexpiredProjectWipMarkers.filter(
+      (marker) => marker.floorId === activeFloor.id && marker.status !== 'turned_off'
+    ).length;
+  }, [unexpiredProjectWipMarkers, activeFloor]);
 
   // CAD Drawing on active floor
-  const activeDrawing = activeFloor?.drawing || null;
+  const activeDrawing = activeFloor?.drawingsByWorkArea?.[activeWorkArea] || null;
   const completedActivityByElement = new Map<string, ConstructionActivityType[]>();
-  currentProject?.dprRecords
+  activeWorkAreaRecords
     .filter((record) => record.floorId === activeFloor?.id && record.status === 'Completed')
     .forEach((record) => {
       const activities = completedActivityByElement.get(record.elementId) || [];
@@ -143,13 +504,16 @@ export default function App() {
     .filter((element) =>
       element.completedActivities.length > 0 && (!element.drawingId || element.drawingId === activeDrawing?.id)
     ) || [];
+  const loggedWallEntityIdsByActivity = activeFloor
+    ? getLoggedWallEntityIdsByActivity(activeWorkAreaRecords, activeFloor.elements, activeFloor.id, activeDrawing?.id)
+    : {};
   const selectedWallBoundaryId = selectedWallBoundary.length
     ? `wall:${selectedWallBoundary.map((entity) => entity.id).sort().join('|')}`
     : undefined;
   const selectedWallRecords = selectedWallBoundaryId
-    ? currentProject?.dprRecords.filter((record) => record.floorId === activeFloor?.id && record.wallBoundaryId === selectedWallBoundaryId) || []
+    ? activeWorkAreaRecords.filter((record) => record.floorId === activeFloor?.id && record.wallBoundaryId === selectedWallBoundaryId)
     : [];
-  const wallBoundaryHighlights = currentProject?.dprRecords
+  const wallBoundaryHighlights = activeWorkAreaRecords
     .filter((record) => record.floorId === activeFloor?.id && record.wallBoundaryEntityIds?.length)
     .filter((record) => {
       const element = activeFloor?.elements.find((item) => item.id === record.elementId);
@@ -157,11 +521,16 @@ export default function App() {
     })
     .map((record) => {
       const element = activeFloor?.elements.find((item) => item.id === record.elementId);
+      const isWallPlasterActivity = ['Internal Wall Plaster', 'Internal Plaster', 'External Plaster', 'Wall Care Putty', 'Painting', 'Skirting'].includes(record.activity);
       return {
-        entityIds: record.wallBoundaryEntityIds!,
+        entityIds: isWallPlasterActivity && element?.cadEntityId
+          ? [element.cadEntityId]
+          : record.wallBoundaryEntityIds!,
         status: record.status,
         activity: record.activity,
+        stage: record.blockworkProgress?.stage,
         thickness: element?.siteWidth || element?.siteThickness,
+        highlightGeometry: element?.cadHighlightGeometry,
       };
     }) || [];
 
@@ -243,18 +612,72 @@ export default function App() {
   const handleUpdateDrawing = (newDrawing: CadDrawingData) => {
     if (!currentProject || !activeFloor) return;
 
-    const updatedFloors = currentProject.floors.map((flr) => {
+    const updatedFloors = activeWorkAreaFloors.map((flr) => {
       if (flr.id === activeFloor.id) {
-        return { ...flr, drawing: newDrawing };
+        return {
+          ...flr,
+          drawingsByWorkArea: { ...flr.drawingsByWorkArea, [activeWorkArea]: newDrawing },
+        };
       }
       return flr;
     });
 
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     updateProjectsState(updatedProjects);
+  };
+
+  const handleDeleteEntity = (entityId: string) => {
+    if (!currentProject || !activeFloor) return;
+
+    // Find the drawing in ANY work area (the drawing key may differ from the active tab)
+    const drawingsByWorkArea = activeFloor.drawingsByWorkArea || {};
+    const drawingEntry = Object.entries(drawingsByWorkArea).find(([, d]) => d != null);
+    // Prefer the drawing for the active work area, but fall back to whichever exists
+    const drawingKey = drawingsByWorkArea[activeWorkArea]
+      ? activeWorkArea
+      : drawingEntry?.[0];
+    const drawing = drawingKey ? drawingsByWorkArea[drawingKey] : activeDrawing;
+
+    if (!drawing) return;
+
+    const remainingEntities = drawing.entities.filter((entity) => entity.id !== entityId);
+    const updatedDrawing: CadDrawingData = {
+      ...drawing,
+      entities: remainingEntities,
+      spatialIndex: buildSpatialIndex(remainingEntities, drawing.bounds),
+    };
+
+    // Patch the floor across ALL work area floor lists so the update is visible everywhere
+    const patchFloor = (floor: Floor) => {
+      if (floor.id !== activeFloor.id) return floor;
+      const updatedDrawingsByWorkArea: Record<string, CadDrawingData> = { ...floor.drawingsByWorkArea };
+      if (drawingKey) updatedDrawingsByWorkArea[drawingKey] = updatedDrawing;
+      return {
+        ...floor,
+        elements: floor.elements.filter((element) => element.cadEntityId !== entityId),
+        drawingsByWorkArea: updatedDrawingsByWorkArea,
+      };
+    };
+
+    // Update every work area's floor list that contains this floor
+    let updatedProject = { ...currentProject };
+    const allWorkAreas = Object.keys(updatedProject.floorsByWorkArea || {}) as WorkArea[];
+    const updatedFloorsByWorkArea = { ...updatedProject.floorsByWorkArea };
+    allWorkAreas.forEach((wa) => {
+      updatedFloorsByWorkArea[wa] = (updatedFloorsByWorkArea[wa] || []).map(patchFloor);
+    });
+    updatedProject = { ...updatedProject, floorsByWorkArea: updatedFloorsByWorkArea };
+
+    const updatedProjects = projects.map((project) =>
+      project.id === currentProject.id ? updatedProject : project
+    );
+
+    updateProjectsState(updatedProjects);
+    setSelectedEntity(null);
+    setSelectedWallBoundary([]);
   };
 
   // Load Sample DXF to current floor
@@ -281,7 +704,7 @@ export default function App() {
       newElements.push(element);
     }
 
-    const updatedFloors = currentProject.floors.map((flr) => {
+    const updatedFloors = activeWorkAreaFloors.map((flr) => {
       if (flr.id === activeFloor.id) {
         return { ...flr, elements: newElements };
       }
@@ -289,7 +712,7 @@ export default function App() {
     });
 
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     updateProjectsState(updatedProjects);
@@ -306,7 +729,7 @@ export default function App() {
     });
     const mergedElements = Array.from(existingMap.values());
 
-    const updatedFloors = currentProject.floors.map((flr) => {
+    const updatedFloors = activeWorkAreaFloors.map((flr) => {
       if (flr.id === activeFloor.id) {
         return { ...flr, elements: mergedElements };
       }
@@ -314,7 +737,7 @@ export default function App() {
     });
 
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     updateProjectsState(updatedProjects);
@@ -325,7 +748,7 @@ export default function App() {
     if (!currentProject || !activeFloor) return;
 
     const filtered = activeFloor.elements.filter((e) => e.id !== elementId);
-    const updatedFloors = currentProject.floors.map((flr) => {
+    const updatedFloors = activeWorkAreaFloors.map((flr) => {
       if (flr.id === activeFloor.id) {
         return { ...flr, elements: filtered };
       }
@@ -333,7 +756,7 @@ export default function App() {
     });
 
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, floors: updatedFloors } : p
+      p.id === currentProject.id ? setWorkAreaFloors(p, activeWorkArea, updatedFloors) : p
     );
 
     updateProjectsState(updatedProjects);
@@ -350,8 +773,9 @@ export default function App() {
     if (!currentProject) return;
 
     const newRecord: DPRRecord = {
-      slNo: currentProject.dprRecords.length + 1,
+      slNo: activeWorkAreaRecords.length + 1,
       id: `dpr_${Date.now()}`,
+      workArea: activeWorkArea,
       date: new Date().toISOString().split('T')[0],
       projectId: currentProject.id,
       projectName: currentProject.name,
@@ -365,7 +789,7 @@ export default function App() {
       calculatedFromCad: true,
       remarks,
       status: 'Completed',
-      engineerName: currentProject.siteEngineer,
+      engineerName: currentUser?.name || currentProject.siteEngineer,
     };
 
     const updatedRecords = [newRecord, ...currentProject.dprRecords];
@@ -374,6 +798,11 @@ export default function App() {
     );
 
     updateProjectsState(updatedProjects);
+    if (activeFloor) {
+      setActiveFloorId(activeFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, activeFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, activeFloor.name);
+    }
   };
 
   const handleSaveWallProgress = (input: {
@@ -407,8 +836,31 @@ export default function App() {
       }
       return total;
     }, 0);
-    const length = drawingLength * unitFactor;
+    const seed = input.entities[0];
+    const seedLen = seed?.length || (seed?.startPoint && seed?.endPoint
+      ? Math.hypot(seed.endPoint.x - seed.startPoint.x, seed.endPoint.y - seed.startPoint.y)
+      : undefined);
+    const length = (seedLen !== undefined && seedLen > 0 ? seedLen : drawingLength) * unitFactor;
     const now = new Date().toISOString();
+
+    let highlightGeometry: CadPoint[] | undefined;
+    if (seed?.startPoint && seed?.endPoint) {
+      const segLen = Math.hypot(seed.endPoint.x - seed.startPoint.x, seed.endPoint.y - seed.startPoint.y);
+      if (segLen > 0) {
+        const thicknessDrawingUnits = (input.thickness || 0.23) / (unitFactor || 1);
+        const normal = {
+          x: -(seed.endPoint.y - seed.startPoint.y) / segLen,
+          y: (seed.endPoint.x - seed.startPoint.x) / segLen,
+        };
+        highlightGeometry = [
+          seed.startPoint,
+          seed.endPoint,
+          { x: seed.endPoint.x + normal.x * thicknessDrawingUnits, y: seed.endPoint.y + normal.y * thicknessDrawingUnits },
+          { x: seed.startPoint.x + normal.x * thicknessDrawingUnits, y: seed.startPoint.y + normal.y * thicknessDrawingUnits },
+        ];
+      }
+    }
+
     const existingElement = activeFloor.elements.find((element) =>
       element.cadBoundaryEntityIds?.length === entityIds.length &&
       element.cadBoundaryEntityIds.every((id, index) => id === entityIds[index])
@@ -427,11 +879,12 @@ export default function App() {
       drawingId: activeDrawing?.id,
       geometricLength: length,
       geometricArea: length * input.height,
-      perimeter: drawingLength * unitFactor,
+      perimeter: (seedLen !== undefined && seedLen > 0 ? seedLen * 2 : drawingLength) * unitFactor,
       siteWidth: input.thickness,
       siteHeight: input.height,
       siteThickness: input.thickness,
       openingDeductions: existingElement?.openingDeductions || 0,
+      cadHighlightGeometry: highlightGeometry || existingElement?.cadHighlightGeometry,
       remarks: input.remarks,
       createdAt: existingElement?.createdAt || now,
       updatedAt: now,
@@ -447,12 +900,13 @@ export default function App() {
       customDeductions: element.openingDeductions,
     });
     const existingRecord = currentProject.dprRecords.find(
-      (record) => record.wallBoundaryId === boundaryId && record.activity === input.activity
+      (record) => record.workArea === activeWorkArea && record.wallBoundaryId === boundaryId && record.activity === input.activity
     );
     const record: DPRRecord = {
       ...(existingRecord || {} as DPRRecord),
-      slNo: existingRecord?.slNo || currentProject.dprRecords.length + 1,
+      slNo: existingRecord?.slNo || activeWorkAreaRecords.length + 1,
       id: existingRecord?.id || `dpr_${Date.now()}`,
+      workArea: activeWorkArea,
       date: now.split('T')[0],
       projectId: currentProject.id,
       projectName: currentProject.name,
@@ -473,12 +927,19 @@ export default function App() {
     const elements = existingElement
       ? activeFloor.elements.map((item) => item.id === existingElement.id ? element : item)
       : [...activeFloor.elements, element];
-    const floors = currentProject.floors.map((floor) => floor.id === activeFloor.id ? { ...floor, elements } : floor);
+    const floors = activeWorkAreaFloors.map((floor) => floor.id === activeFloor.id ? { ...floor, elements } : floor);
     const dprRecords = existingRecord
       ? currentProject.dprRecords.map((item) => item.id === existingRecord.id ? record : item)
       : [record, ...currentProject.dprRecords];
-    const updatedProjects = projects.map((project) => project.id === currentProject.id ? { ...project, floors, dprRecords } : project);
+    const updatedProjects = projects.map((project) => project.id === currentProject.id
+      ? { ...setWorkAreaFloors(project, activeWorkArea, floors), dprRecords }
+      : project);
     updateProjectsState(updatedProjects);
+    if (activeFloor) {
+      setActiveFloorId(activeFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, activeFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, activeFloor.name);
+    }
   };
 
   const handleSaveCadTakeoff = (input: {
@@ -486,22 +947,152 @@ export default function App() {
     activity: ConstructionActivityType;
     depth: number;
     thickness: number;
+    subcontractorName: string;
     remarks: string;
     quantity: number;
     unit: 'm' | 'm²' | 'm³';
+    blockworkEntries?: BlockworkProgress[];
   }) => {
-    if (!currentProject || !activeFloor) return;
+    if (!currentProject) return;
+    const targetFloor = (input.draft.floorId ? activeWorkAreaFloors.find((floor) => floor.id === input.draft.floorId) : null) || activeFloor;
+    if (!targetFloor) return;
     const now = new Date().toISOString();
+    if (input.blockworkEntries?.length) {
+      const selectedEntityIds = Array.from(new Set([
+        ...(input.draft.wallBoundaryEntityIds || []),
+        ...(input.draft.cadEntityId ? [input.draft.cadEntityId] : []),
+      ])).sort();
+      const priorWallRecord = currentProject.dprRecords
+        .filter((record) => record.workArea === activeWorkArea && record.floorId === targetFloor.id &&
+          record.activity === 'Brickwork' && record.blockworkProgress && record.wallBoundaryEntityIds?.length)
+        .map((record) => ({
+          record,
+          overlap: record.wallBoundaryEntityIds!.filter((id) => selectedEntityIds.includes(id)).length,
+        }))
+        .filter(({ overlap }) => overlap > 0)
+        .sort((first, second) => second.overlap - first.overlap)[0]?.record;
+      const entityIds = priorWallRecord?.wallBoundaryEntityIds || selectedEntityIds;
+      const wallBoundaryId = priorWallRecord?.wallBoundaryId || `wall:${entityIds.join('|')}`;
+      const existingElement = targetFloor.elements.find((element) =>
+        entityIds.length > 0 && element.cadBoundaryEntityIds?.length === entityIds.length &&
+        element.cadBoundaryEntityIds.every((id, index) => id === entityIds[index])
+      ) || targetFloor.elements.find((element) => element.cadEntityId === input.draft.cadEntityId);
+      const elementId = existingElement?.id || `WAL-${Date.now().toString().slice(-6)}`;
+      const element: ConstructionElement = {
+        ...(existingElement || {} as ConstructionElement),
+        id: elementId,
+        name: existingElement?.name || `Block Work wall · ${input.draft.cadLayer}`,
+        category: 'Wall',
+        floorId: targetFloor.id,
+        floorName: targetFloor.name,
+        cadEntityId: input.draft.cadEntityId,
+        cadBoundaryEntityIds: entityIds,
+        cadLayer: input.draft.cadLayer,
+        drawingId: targetFloor.drawingsByWorkArea?.[activeWorkArea]?.id,
+        geometricLength: input.draft.length,
+        geometricArea: input.draft.length * input.blockworkEntries[0].totalWallHeight,
+        perimeter: input.draft.perimeter,
+        siteWidth: input.thickness,
+        siteHeight: input.blockworkEntries[0].totalWallHeight,
+        siteThickness: input.thickness,
+        openingDeductions: existingElement?.openingDeductions || 0,
+        cadHighlightGeometry: input.draft.highlightGeometry,
+        remarks: input.remarks,
+        createdAt: existingElement?.createdAt || now,
+        updatedAt: now,
+      };
+      const today = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+      const existingStageRecords = currentProject.dprRecords.filter((record) =>
+        record.workArea === activeWorkArea && record.floorId === targetFloor.id &&
+        record.wallBoundaryId === wallBoundaryId && record.blockworkProgress
+      );
+      const lowerBuiltBefore = existingStageRecords
+        .filter((record) => record.blockworkProgress?.stage === 'lower')
+        .reduce((total, record) => total + (record.blockworkProgress?.height || 0), 0);
+      const upperBuiltBefore = existingStageRecords
+        .filter((record) => record.blockworkProgress?.stage === 'upper')
+        .reduce((total, record) => total + (record.blockworkProgress?.height || 0), 0);
+      const newRecords: DPRRecord[] = input.blockworkEntries.map((progress, index) => {
+        const quantity = calculateElementQuantity({
+          element: { ...element, siteHeight: progress.height },
+          activity: 'Brickwork',
+          customLength: input.draft.length,
+          customWidth: input.thickness,
+          customHeight: progress.height,
+          customArea: input.draft.length * progress.height,
+          customThickness: input.thickness,
+          customDeductions: 0,
+        });
+        const stageLabel = progress.stage === 'lower' ? 'Lower blockwork' : progress.stage === 'sill_band' ? 'Sill band' : 'Upper blockwork';
+        const cumulativeHeight = progress.stage === 'lower'
+          ? lowerBuiltBefore + progress.height
+          : progress.stage === 'upper' ? upperBuiltBefore + progress.height : progress.height;
+        const targetHeight = progress.stage === 'upper'
+          ? Math.max(0, progress.totalWallHeight - progress.lowerWallHeight - progress.sillBandThickness)
+          : progress.lowerWallHeight;
+        const status: DPRRecord['status'] = progress.stage === 'sill_band' || cumulativeHeight >= targetHeight - 0.001
+          ? 'Completed'
+          : 'In Progress';
+        return {
+          slNo: activeWorkAreaRecords.length + index + 1,
+          id: `dpr_${Date.now()}_${index}`,
+          workArea: activeWorkArea,
+          date: today,
+          projectId: currentProject.id,
+          projectName: currentProject.name,
+          floorId: targetFloor.id,
+          floorName: targetFloor.name,
+          elementId,
+          elementName: `${element.name} · ${stageLabel}`,
+          wallBoundaryId,
+          wallBoundaryEntityIds: entityIds,
+          activity: 'Brickwork',
+          quantity: quantity.quantity,
+          unit: quantity.unit,
+          calculatedFromCad: true,
+          remarks: input.remarks || `${stageLabel}: ${progress.height.toFixed(2)} m vertical progress · ${quantity.formulaDescription}`,
+          status,
+          engineerName: currentUser?.name || currentProject.siteEngineer,
+          subcontractorName: input.subcontractorName,
+          blockworkProgress: progress,
+        };
+      });
+      const updatedElements = existingElement
+        ? targetFloor.elements.map((item) => item.id === existingElement.id ? element : item)
+        : [...targetFloor.elements, element];
+      const updatedFloors = activeWorkAreaFloors.map((floor) =>
+        floor.id === targetFloor.id ? { ...floor, elements: updatedElements } : floor
+      );
+      const updatedProjects = projects.map((project) => project.id === currentProject.id
+        ? { ...setWorkAreaFloors(project, activeWorkArea, updatedFloors), dprRecords: [...newRecords, ...project.dprRecords] }
+        : project
+      );
+      updateProjectsState(updatedProjects);
+      setActiveFloorId(targetFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, targetFloor.id);
+      sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, targetFloor.name);
+      setActiveView('cad');
+      setCadTakeoffDraft(null);
+      return;
+    }
     const elementId = `${input.draft.mode === 'wall' ? 'WAL' : 'FLR'}-${Date.now().toString().slice(-6)}`;
+    const boundaryIds = input.draft.wallBoundaryEntityIds?.length
+      ? input.draft.wallBoundaryEntityIds
+      : input.draft.cadEntityId ? [input.draft.cadEntityId] : [];
+    const wallBoundaryId = boundaryIds.length > 0 ? `wall:${[...boundaryIds].sort().join('|')}` : undefined;
+    const targetDrawingId = targetFloor.drawingsByWorkArea?.[activeWorkArea]?.id
+      || Object.values(targetFloor.drawingsByWorkArea || {})[0]?.id;
+
     const element: ConstructionElement = {
       id: elementId,
-      name: `${input.activity} takeoff`,
-      category: input.draft.mode === 'wall' ? 'Wall' : 'Slab',
-      floorId: activeFloor.id,
-      floorName: activeFloor.name,
+      name: input.activity === 'Brickwork' ? `Block Work wall · ${input.draft.cadLayer}` : `${input.activity} takeoff`,
+      category: input.draft.rccCategory || (input.draft.mode === 'wall' ? 'Wall' : 'Slab'),
+      floorId: targetFloor.id,
+      floorName: targetFloor.name,
       cadEntityId: input.draft.cadEntityId,
+      cadBoundaryEntityIds: boundaryIds.length > 0 ? boundaryIds : undefined,
       cadLayer: input.draft.cadLayer,
-      drawingId: activeDrawing?.id,
+      drawingId: targetDrawingId,
       geometricLength: input.draft.length,
       geometricArea: input.draft.area,
       perimeter: input.draft.perimeter,
@@ -525,51 +1116,156 @@ export default function App() {
       customDeductions: 0,
     });
     const record: DPRRecord = {
-      slNo: currentProject.dprRecords.length + 1,
+      slNo: activeWorkAreaRecords.length + 1,
       id: `dpr_${Date.now()}`,
+      workArea: activeWorkArea,
       date: now.split('T')[0],
       projectId: currentProject.id,
       projectName: currentProject.name,
-      floorId: activeFloor.id,
-      floorName: activeFloor.name,
+      floorId: targetFloor.id,
+      floorName: targetFloor.name,
       elementId,
       elementName: element.name,
+      wallBoundaryId,
+      wallBoundaryEntityIds: boundaryIds.length > 0 ? boundaryIds : undefined,
       activity: input.activity,
       quantity: result.quantity,
       unit: result.unit,
       calculatedFromCad: true,
       remarks: input.remarks || `${result.formula} · ${result.formulaDescription}`,
       status: 'Completed',
-      engineerName: currentProject.siteEngineer,
+      engineerName: currentUser?.name || currentProject.siteEngineer,
+      subcontractorName: input.subcontractorName,
     };
-    const updatedFloors = currentProject.floors.map((floor) =>
-      floor.id === activeFloor.id ? { ...floor, elements: [...floor.elements, element] } : floor
+    const updatedFloors = activeWorkAreaFloors.map((floor) =>
+      floor.id === targetFloor.id ? { ...floor, elements: [...floor.elements, element] } : floor
     );
     const updatedProjects = projects.map((project) =>
       project.id === currentProject.id
-        ? { ...project, floors: updatedFloors, dprRecords: [record, ...project.dprRecords] }
+        ? { ...setWorkAreaFloors(project, activeWorkArea, updatedFloors), dprRecords: [record, ...project.dprRecords] }
         : project
     );
     updateProjectsState(updatedProjects);
+    setActiveFloorId(targetFloor.id);
+    sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, targetFloor.id);
+    sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, targetFloor.name);
+    setActiveView('cad');
     setCadTakeoffDraft(null);
   };
 
   // Update DPR Records
   const handleUpdateDprRecords = (updatedRecords: DPRRecord[]) => {
     if (!currentProject) return;
+    const recordsFromOtherWorkAreas = currentProject.dprRecords.filter(
+      (record) => record.workArea !== activeWorkArea
+    );
+    const dprRecords = [
+      ...updatedRecords.map((record) => ({ ...record, workArea: activeWorkArea })),
+      ...recordsFromOtherWorkAreas,
+    ];
     const updatedProjects = projects.map((p) =>
-      p.id === currentProject.id ? { ...p, dprRecords: updatedRecords } : p
+      p.id === currentProject.id ? { ...p, dprRecords } : p
     );
     updateProjectsState(updatedProjects);
   };
 
   // Quick PDF Export
-  const handleHeaderExportPdf = () => {
+  const handleHeaderExportPdf = async () => {
     if (!currentProject) return;
+    const { generateDprPdf } = await import('./utils/pdfExport');
     generateDprPdf({
-      project: currentProject,
-      records: currentProject.dprRecords,
+      project: { ...currentProject, dprRecords: activeWorkAreaRecords },
+      records: activeWorkAreaRecords,
     });
+  };
+
+  const handleMountViewportApi = useCallback((api: CadViewportApi) => {
+    viewportApiRef.current = api;
+  }, []);
+
+  const handleChooseConcreteFromDrawing = (
+    category: string,
+    elementCategory: ConstructionElement['category'],
+    mode: 'wall' | 'area'
+  ) => {
+    setActiveWorkArea('rcc');
+    setRccTakeoffPreset({ category, elementCategory, mode });
+    setSelectedEntity(null);
+    setSelectedWallBoundary([]);
+    setCadTakeoffDraft(null);
+    setActiveView('cad');
+  };
+
+  // Rectification & Quality Snagging Handlers
+  const handleNavigateToCadForRectification = (activity: string, floorId?: string) => {
+    setRectificationTargetActivity(activity);
+    setRectificationDraft(null);
+    // Auto-trigger the takeoff mode picker so the engineer picks wall points
+    setRectificationTakeoffMode('wall_takeoff');
+    if (floorId) {
+      setActiveFloorId(floorId);
+    }
+    setSelectedEntity(null);
+    setSelectedWallBoundary([]);
+    setCadTakeoffDraft(null);
+    setActiveView('cad');
+  };
+
+  const handleCancelRectificationMode = () => {
+    setRectificationTargetActivity(null);
+    setRectificationDraft(null);
+    setRectificationTakeoffMode(null);
+  };
+
+  const handleRaiseTicket = (ticketInput: Omit<RectificationTicket, 'id' | 'raisedAt' | 'status'>) => {
+    if (!currentProject) return;
+    const existingTickets = currentProject.rectificationTickets || [];
+    const newId = `TKT-${1001 + existingTickets.length}`;
+    // Merge in the takeoff draft geometry if present (overwrites any entity-based fields)
+    const draftFields = rectificationDraft
+      ? {
+          cadEntityId: rectificationDraft.cadEntityId ?? ticketInput.cadEntityId,
+          wallBoundaryEntityIds: rectificationDraft.wallBoundaryEntityIds ?? ticketInput.wallBoundaryEntityIds,
+          cadHighlightGeometry: rectificationDraft.highlightGeometry ?? ticketInput.cadHighlightGeometry,
+        }
+      : {};
+    const newTicket: RectificationTicket = {
+      ...ticketInput,
+      ...draftFields,
+      id: newId,
+      projectId: currentProject.id,
+      raisedBy: currentUser ? `${currentUser.name} (${currentUser.role})` : (ticketInput.raisedBy || 'Site Engineer'),
+      raisedAt: new Date().toISOString(),
+      status: 'Open',
+    };
+    const updatedTickets = [newTicket, ...existingTickets];
+    const updatedProjects = projects.map((p) =>
+      p.id === currentProject.id ? { ...p, rectificationTickets: updatedTickets } : p
+    );
+    updateProjectsState(updatedProjects);
+    setIsRaiseTicketModalOpen(false);
+    setRectificationDraft(null);
+    setRectificationTargetActivity(null);
+    setRectificationTakeoffMode(null);
+  };
+
+  const handleUpdateTickets = (updatedTickets: RectificationTicket[]) => {
+    if (!currentProject) return;
+    const updatedProjects = projects.map((p) =>
+      p.id === currentProject.id ? { ...p, rectificationTickets: updatedTickets } : p
+    );
+    updateProjectsState(updatedProjects);
+  };
+
+  const handleViewTicketOnCad = (ticket: RectificationTicket) => {
+    if (ticket.floorId) {
+      setActiveFloorId(ticket.floorId);
+    }
+    if (activeDrawing && ticket.cadEntityId) {
+      const match = activeDrawing.entities.find((e) => e.id === ticket.cadEntityId);
+      if (match) setSelectedEntity(match);
+    }
+    setActiveView('cad');
   };
 
   if (!currentProject) {
@@ -580,37 +1276,162 @@ export default function App() {
     );
   }
 
+  const activeWorkAreaProject: Project = {
+    ...currentProject,
+    floors: activeWorkAreaFloors,
+    dprRecords: activeWorkAreaRecords,
+  };
+
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-neutral-950 font-sans text-neutral-100 antialiased">
-      {/* Top Navigation Bar adhering to Top Bar Contract */}
-      <Header
-        currentProject={currentProject}
-        activeView={activeView}
-        onNavigate={setActiveView}
-        onExportPdf={handleHeaderExportPdf}
-      />
+    <div className="flex flex-col h-[100dvh] w-full min-w-0 max-w-full overflow-hidden bg-neutral-950 font-sans text-neutral-100 antialiased">
+      <div className="flex items-center justify-between border-b border-neutral-800 bg-neutral-950/80 px-3 sm:px-4 py-2 shrink-0 z-30">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => setIsMobileMenuOpen((prev) => !prev)}
+            className="md:hidden p-1.5 -ml-1 text-neutral-300 hover:text-white rounded-lg hover:bg-neutral-800 transition-colors cursor-pointer"
+            title="Toggle Navigation Menu"
+            aria-label="Toggle navigation menu"
+          >
+            <Menu className="w-5 h-5 text-cyan-400" />
+          </button>
+          <span className="text-[11px] font-mono font-bold tracking-wider text-neutral-300 hidden sm:inline shrink-0">PATIL CONSTRUCTION</span>
+          <span className="text-neutral-600 hidden sm:inline">·</span>
+          <span className="text-[11px] text-cyan-400 font-medium truncate max-w-[120px] xs:max-w-[160px] sm:max-w-xs">{currentProject.name}</span>
+          <span className="text-neutral-600 hidden md:inline">·</span>
+
+          {/* Desktop Live Sync Badge */}
+          <div className="relative group hidden md:block">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[10px] font-mono cursor-pointer transition-colors ${
+                isLiveSyncConnected
+                  ? 'bg-emerald-950/70 border-emerald-800/80 text-emerald-300'
+                  : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isLiveSyncConnected ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-500'
+                }`}
+              />
+              <span>Live Sync</span>
+              <span className="text-neutral-500">·</span>
+              <span className="text-neutral-200 font-semibold">{onlineEngineersCount} Online</span>
+            </span>
+
+            {/* Hover Tooltip with active engineers */}
+            {onlineEngineers.length > 0 && (
+              <div className="absolute left-0 mt-1 hidden group-hover:block z-50 w-60 p-2.5 rounded-lg bg-neutral-900 border border-neutral-700 shadow-xl text-[11px] text-neutral-200 animate-fadeIn pointer-events-none">
+                <div className="text-[10px] uppercase font-bold text-neutral-400 border-b border-neutral-800 pb-1 mb-1.5 flex items-center gap-1.5">
+                  <Users className="w-3 h-3 text-emerald-400" />
+                  <span>Online Engineers ({onlineEngineers.length})</span>
+                </div>
+                <div className="space-y-1">
+                  {onlineEngineers.map((eng, idx) => (
+                    <div key={idx} className="flex items-center justify-between text-neutral-300">
+                      <span className="truncate">{eng.name}</span>
+                      <span className="text-[10px] text-neutral-500 font-mono">{eng.role || 'Engineer'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Mobile Live Sync Pill */}
+          <div className="relative group md:hidden shrink-0">
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[9px] font-mono ${
+                isLiveSyncConnected
+                  ? 'bg-emerald-950/70 border-emerald-800/80 text-emerald-300'
+                  : 'bg-neutral-900 border-neutral-800 text-neutral-400'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isLiveSyncConnected ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-500'
+                }`}
+              />
+              <span>{onlineEngineersCount}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <UserProfileWidget
+            currentUser={currentUser}
+            onOpenLogin={() => setIsLoginModalOpen(true)}
+            onLogout={handleLogout}
+          />
+          <button
+            type="button"
+            onClick={() => setIsSharedFolderModalOpen(true)}
+            className="inline-flex items-center gap-1.5 sm:gap-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2 sm:px-3 py-1.5 text-xs font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20"
+          >
+            <FolderOpen className="h-4 w-4 shrink-0" />
+            <span className="hidden sm:inline">Shared Folder</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Real-Time Live Sync Notification Toast */}
+      {liveSyncNotification && (
+        <div className="fixed top-12 right-4 sm:right-6 z-50 flex items-center gap-2.5 px-3 sm:px-4 py-2 sm:py-2.5 rounded-lg bg-gradient-to-r from-emerald-950 via-neutral-900 to-neutral-900 border border-emerald-500/60 text-emerald-200 text-xs shadow-2xl shadow-emerald-950/80 animate-fadeIn max-w-[90vw]">
+          <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+          <span className="font-semibold truncate">{liveSyncNotification.message}</span>
+          <span className="text-[10px] text-emerald-400/80 font-mono ml-2 border-l border-emerald-800/80 pl-2 shrink-0">
+            {liveSyncNotification.timestamp}
+          </span>
+        </div>
+      )}
 
       {/* Main Workspace Frame */}
-      <div className="flex flex-1 overflow-hidden relative">
-        {/* Left Application Sidebar */}
-        <Sidebar
-          activeView={activeView}
-          onNavigate={setActiveView}
-          project={currentProject}
-          activeFloorId={activeFloorId}
-          onSelectFloor={(flrId) => {
-            setActiveFloorId(flrId);
-            setSelectedEntity(null);
-          }}
-          onOpenDwgGuide={() => setIsDwgGuideOpen(true)}
-        />
+      <div className="flex flex-1 overflow-hidden relative min-w-0">
+        {/* Mobile Sidebar Backdrop Overlay */}
+        {isMobileMenuOpen && (
+          <div
+            className="fixed inset-0 z-40 bg-black/75 backdrop-blur-xs md:hidden animate-fadeIn"
+            onClick={() => setIsMobileMenuOpen(false)}
+          />
+        )}
+
+        {/* Sidebar Drawer on Mobile / Docked on Desktop */}
+        <div
+          className={`fixed md:relative inset-y-0 left-0 z-50 md:z-20 transition-transform duration-200 ease-out shadow-2xl md:shadow-none ${
+            isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+          } ${activeView === 'cad' ? (isNavigationPanelVisible ? 'md:translate-x-0' : 'md:-translate-x-full md:absolute md:z-40') : ''}`}
+        >
+          <Sidebar
+            activeView={activeView}
+            onNavigate={(view) => {
+              setActiveView(view);
+              setIsMobileMenuOpen(false);
+            }}
+            activeWorkArea={activeWorkArea}
+            onNavigateToWorkArea={(wa, v) => {
+              handleNavigateToWorkArea(wa, v);
+              setIsMobileMenuOpen(false);
+            }}
+            project={activeWorkAreaProject}
+            onOpenDwgGuide={() => {
+              setIsDwgGuideOpen(true);
+              setIsMobileMenuOpen(false);
+            }}
+            onOpenSharedFolder={() => {
+              setIsSharedFolderModalOpen(true);
+              setIsMobileMenuOpen(false);
+            }}
+            onCloseMobile={() => setIsMobileMenuOpen(false)}
+          />
+        </div>
 
         {/* Dynamic Viewport Area */}
-        <main className="flex-1 flex flex-col h-full overflow-hidden relative">
+        <main className="flex-1 flex flex-col h-full overflow-hidden relative min-w-0">
           {activeView === 'dashboard' && (
             <DashboardView
-              project={currentProject}
+              project={{ ...currentProject, floors: activeWorkAreaFloors }}
               allProjectsCount={projects.length}
+              activeWorkArea={activeWorkArea}
               onNavigate={setActiveView}
               onSelectFloor={(flrId) => {
                 setActiveFloorId(flrId);
@@ -621,6 +1442,92 @@ export default function App() {
 
           {activeView === 'cad' && (
             <div className="flex-1 flex flex-col h-full overflow-hidden">
+              {/* Option Bar above CAD Viewport */}
+              <div className="flex flex-wrap items-center justify-between border-b border-neutral-800 bg-neutral-900/95 px-3 py-1.5 gap-2 shrink-0 z-20">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setCadViewportMode('completed_takeoff')}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      cadViewportMode === 'completed_takeoff'
+                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-sm'
+                        : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/80 border border-transparent'
+                    }`}
+                  >
+                    <Compass className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Completed work takeoff</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setCadViewportMode('wip_viewport')}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      cadViewportMode === 'wip_viewport'
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-sm'
+                        : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/80 border border-transparent'
+                    }`}
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Work in Progress Viewport</span>
+                    {activeFloorWipCount > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-rose-500/30 text-rose-300 font-bold border border-rose-500/50">
+                        {activeFloorWipCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {/* In WIP mode, show the activities selection and guide */}
+                {cadViewportMode === 'wip_viewport' && (
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <span className="text-[11px] text-rose-300/80 font-medium">Activity:</span>
+                    <div className="flex items-center gap-1 overflow-x-auto max-w-[50vw] sm:max-w-none py-0.5">
+                      {WIP_ACTIVITY_OPTIONS.map((act) => (
+                        <button
+                          key={act.value}
+                          type="button"
+                          onClick={() => setSelectedWipActivity(act.value)}
+                          className={`px-2 py-1 rounded text-[11px] font-medium transition-all shrink-0 cursor-pointer ${
+                            selectedWipActivity === act.value
+                              ? 'bg-rose-600 text-white shadow-xs font-bold'
+                              : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
+                          }`}
+                        >
+                          {act.label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[10px] text-neutral-400 italic hidden md:inline">
+                      👉 Tap drawing to place pointer · Expires after 12 hours
+                    </span>
+                    {(currentProject?.wipMarkers?.length || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateWipMarkers([])}
+                        className="flex items-center gap-1.5 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 hover:text-rose-200"
+                        title="Remove every WIP marker from this project"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Remove all markers</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {cadViewportMode === 'completed_takeoff' && (
+                  <div className="flex items-center gap-2 text-[11px] text-neutral-400">
+                    {activeFloorWipCount > 0 ? (
+                      <span className="flex items-center gap-1.5 text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded text-[11px]">
+                        <MapPin className="w-3 h-3 text-amber-400" />
+                        <span>{activeFloorWipCount} active WIP reminder pin(s) · Auto turns off within 5000mm takeoff</span>
+                      </span>
+                    ) : (
+                      <span className="text-neutral-500 text-[11px]">Clean drawing · Ready for takeoff</span>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="flex-1 flex h-full overflow-hidden">
                 {/* CAD Layers Panel (Toggleable) */}
                 {isLayersPanelVisible && activeDrawing && (
@@ -640,16 +1547,29 @@ export default function App() {
                 {/* Central Interactive CAD Canvas */}
                 <CadViewport
                   drawing={activeDrawing}
+                  workArea={activeWorkArea}
+                  floorId={activeFloor?.id || ''}
+                  floors={activeWorkAreaFloors.slice().sort((a, b) => a.levelNumber - b.levelNumber)}
+                  onSelectFloor={(floorId) => {
+                    setActiveFloorId(floorId);
+                    setSelectedEntity(null);
+                    setSelectedWallBoundary([]);
+                    setCadTakeoffDraft(null);
+                  }}
                   completedElements={completedCadElements}
                   wallBoundaryHighlights={wallBoundaryHighlights}
+                  blockedWallEntityIdsByActivity={loggedWallEntityIdsByActivity}
                   selectedWallBoundary={selectedWallBoundary}
                   pendingTakeoff={cadTakeoffDraft}
                   isLayersPanelVisible={isLayersPanelVisible}
                   onToggleLayersPanel={() => setIsLayersPanelVisible((visible) => !visible)}
+                  isNavigationPanelVisible={isNavigationPanelVisible}
+                  onToggleNavigationPanel={() => setIsNavigationPanelVisible((visible) => !visible)}
                   selectedEntity={selectedEntity}
                   onSelectEntity={setSelectedEntity}
                   onSelectWallBoundary={setSelectedWallBoundary}
                   onUpdateDrawing={handleUpdateDrawing}
+                  onDeleteEntity={handleDeleteEntity}
                   onOpenClassifyModal={() => {
                     setElementToEdit(null);
                     setIsClassifyModalOpen(true);
@@ -657,27 +1577,38 @@ export default function App() {
                   onOpenDwgGuide={() => setIsDwgGuideOpen(true)}
                   onLoadSample={handleLoadSample}
                   onOpenSmartScan={() => setIsSmartScanModalOpen(true)}
-                  onTakeoffReady={setCadTakeoffDraft}
-                  onMountViewportApi={useCallback((api: CadViewportApi) => { viewportApiRef.current = api; }, [])}
+                  rccTakeoffPreset={rccTakeoffPreset}
+                  onCancelRccTakeoffPreset={() => setRccTakeoffPreset(null)}
+                  onTakeoffReady={(draft) => {
+                    // If we are in rectification mode, route the takeoff draft to the
+                    // RaiseTicketModal instead of the normal CadTakeoffModal
+                    if (rectificationTargetActivity) {
+                      setRectificationDraft(draft);
+                      setRectificationTakeoffMode(null);
+                      setIsRaiseTicketModalOpen(true);
+                    } else {
+                      setCadTakeoffDraft(rccTakeoffPreset
+                        ? { ...draft, rccCategory: rccTakeoffPreset.elementCategory, rccLabel: rccTakeoffPreset.category }
+                        : draft);
+                      setRccTakeoffPreset(null);
+                    }
+                  }}
+                  onMountViewportApi={handleMountViewportApi}
+                  rectificationActivity={rectificationTargetActivity}
+                  onCancelRectificationMode={handleCancelRectificationMode}
+                  onOpenRaiseTicketModal={() => setIsRaiseTicketModalOpen(true)}
+                  rectificationTickets={currentProject?.rectificationTickets || []}
+                  rectificationTakeoffMode={rectificationTakeoffMode}
+                  onClearRectificationTakeoffMode={() => setRectificationTakeoffMode(null)}
+                  viewportSubMode={cadViewportMode}
+                  onSelectViewportSubMode={setCadViewportMode}
+                  wipMarkers={unexpiredProjectWipMarkers}
+                  onUpdateWipMarkers={handleUpdateWipMarkers}
+                  selectedWipActivity={selectedWipActivity}
+                  onSelectWipActivity={setSelectedWipActivity}
+                  isRectificationView={Boolean(rectificationTargetActivity)}
                 />
 
-                {/* Right Takeoff & Properties Sidebar */}
-                <PropertiesSidebar
-                  selectedEntity={selectedEntity}
-                  selectedWallBoundary={selectedWallBoundary}
-                  wallBoundaryRecords={selectedWallRecords}
-                  onSaveWallProgress={handleSaveWallProgress}
-                  activeFloor={activeFloor}
-                  project={currentProject}
-                  drawingUnits={activeDrawing?.units || 'm'}
-                  unitScaleFactor={activeDrawing?.unitScaleFactor || 1.0}
-                  onOpenClassifyModal={(elem) => {
-                    setElementToEdit(elem || null);
-                    setIsClassifyModalOpen(true);
-                  }}
-                  onAddToDpr={handleAddToDpr}
-                  onDeleteElement={handleDeleteElement}
-                />
               </div>
 
               {/* Bottom DPR Tray (Collapsible) */}
@@ -685,7 +1616,7 @@ export default function App() {
                 <div className="px-4 py-2 flex items-center justify-between border-b border-neutral-800/80 bg-neutral-950">
                   <div className="flex items-center gap-3">
                     <span className="font-semibold text-neutral-300">
-                      Floor DPR Records ({currentProject.dprRecords.filter((r) => r.floorId === activeFloor?.id).length})
+                      Floor DPR Records ({activeWorkAreaRecords.filter((r) => r.floorId === activeFloor?.id).length})
                     </span>
                     <span className="text-neutral-500">·</span>
                     <span className="text-neutral-400">
@@ -695,7 +1626,10 @@ export default function App() {
 
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => setActiveView('dpr')}
+                      onClick={() => {
+                        setDprDateFilter(getTodayDateKey());
+                        setActiveView('dpr');
+                      }}
                       className="px-2 py-1 text-[11px] text-cyan-400 hover:text-cyan-300 font-medium transition-colors"
                     >
                       Full Worksheet →
@@ -723,7 +1657,7 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-neutral-900">
-                        {currentProject.dprRecords
+                        {activeWorkAreaRecords
                           .filter((r) => r.floorId === activeFloor?.id)
                           .slice(0, 5)
                           .map((rec) => (
@@ -748,15 +1682,24 @@ export default function App() {
 
           {activeView === 'calculator' && (
             <QuantityCalculatorView
-              project={currentProject}
+              project={activeWorkAreaProject}
+              workArea={activeWorkArea}
+              activeFloorId={activeFloor?.id}
               onAddToDpr={handleAddToDpr}
-              onNavigateToDpr={() => setActiveView('dpr')}
+              onChooseConcreteFromDrawing={handleChooseConcreteFromDrawing}
+              onNavigateToDpr={() => {
+                setDprDateFilter(getTodayDateKey());
+                setActiveView('dpr');
+              }}
             />
           )}
 
           {activeView === 'dpr' && (
             <DprWorksheetView
-              project={currentProject}
+              project={activeWorkAreaProject}
+              workArea={activeWorkArea}
+              dateFilter={dprDateFilter}
+              onDateFilterChange={setDprDateFilter}
               onUpdateDprRecords={handleUpdateDprRecords}
               onSelectFloor={(flrId) => {
                 setActiveFloorId(flrId);
@@ -769,6 +1712,7 @@ export default function App() {
             <ProjectsManagerView
               projects={projects}
               activeProjectId={currentProject.id}
+              activeWorkArea={activeWorkArea}
               onSelectActiveProject={handleSelectActiveProject}
               onSaveProjects={updateProjectsState}
               onNavigateToCad={(flrId) => {
@@ -779,7 +1723,170 @@ export default function App() {
           )}
 
           {activeView === 'reports' && (
-            <ReportsView project={currentProject} />
+            <ReportsView project={activeWorkAreaProject} />
+          )}
+
+          {activeView === 'calendar' && (
+            <DprCalendarView
+              project={activeWorkAreaProject}
+              selectedDate={dprDateFilter}
+              onSelectDate={(date) => {
+                setDprDateFilter(date);
+                setActiveView('dpr');
+              }}
+            />
+          )}
+          {activeView === 'boq' && (
+            <BoqView
+              project={currentProject}
+              onNavigateToDpr={() => {
+                setDprDateFilter(getTodayDateKey());
+                setActiveView('dpr');
+              }}
+              onSaveBoqQuantities={async (boqQuantities) => {
+                const nextScopeTotals = getBoqScopeTotals(boqQuantities);
+                const updatedProjects = projects.map((project) => {
+                  if (project.id !== currentProject.id) return project;
+
+                  return {
+                    ...project,
+                    boqQuantities,
+                    workScopeTotals: {
+                      ...project.workScopeTotals,
+                      concrete: nextScopeTotals.concrete ?? project.workScopeTotals?.concrete,
+                      barsUsed: nextScopeTotals.barsUsed ?? project.workScopeTotals?.barsUsed,
+                      brickwork: nextScopeTotals.brickwork ?? project.workScopeTotals?.brickwork,
+                      plaster: nextScopeTotals.plaster ?? project.workScopeTotals?.plaster,
+                      shuttering: nextScopeTotals.shuttering ?? project.workScopeTotals?.shuttering,
+                      flooring: nextScopeTotals.flooring ?? project.workScopeTotals?.flooring,
+                    },
+                    updatedAt: new Date().toISOString(),
+                  };
+                });
+                hasLocalProjectChanges.current = true;
+                const saved = await syncProjectsToServer(updatedProjects);
+                if (saved) setProjects(updatedProjects);
+                return saved;
+              }}
+            />
+          )}
+          {activeView === 'extractor' && (
+            <div className="flex-1 overflow-y-auto bg-neutral-950 p-6 text-xs">
+              <section className="mx-auto max-w-5xl rounded-xl border border-neutral-800 bg-neutral-900/80 p-6 shadow-[0_0_0_1px_rgba(34,211,238,0.08),0_20px_60px_rgba(15,23,42,0.7)]">
+                <div className="flex flex-col gap-4 border-b border-neutral-800 pb-5 md:flex-row md:items-center md:justify-between">
+                  <div>
+                    <p className="text-[10px] uppercase tracking-[0.2em] text-cyan-400">OTHERS</p>
+                    <h2 className="mt-2 text-2xl font-semibold text-neutral-100">Quantity Extractor</h2>
+                  </div>
+
+                  <label className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-4 py-2.5 font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20">
+                    <FolderOpen className="h-4 w-4" />
+                    <span>Open extractor output</span>
+                    <input
+                      type="file"
+                      multiple
+                      className="hidden"
+                      ref={(element) => element?.setAttribute('webkitdirectory', '')}
+                      onChange={handleExtractorFiles}
+                      accept=".json,.csv"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-5 flex items-center justify-between gap-3 rounded-md border border-neutral-800 bg-neutral-950/60 px-4 py-3 text-sm">
+                  <div>
+                    <p className="text-[10px] uppercase tracking-[0.18em] text-neutral-500">Status</p>
+                    <p className="mt-1 text-neutral-200">{extractorStatus}</p>
+                  </div>
+                  {extractorData && (
+                    <button
+                      type="button"
+                      onClick={() => void applyExtractorImportToProject(extractorData)}
+                      className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                    >
+                      Import into current project
+                    </button>
+                  )}
+                </div>
+
+                {!extractorData ? (
+                  <div className="mt-6 rounded border border-dashed border-neutral-700 bg-neutral-950/40 p-8 text-center text-neutral-500">
+                    No data loaded yet. Select the extractor output folder to scan for latest_bbs_takeoff.json.
+                  </div>
+                ) : (
+                  <>
+                    <div className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+                      {[
+                        { label: 'Steel Weight', value: `${(extractorData.totalSteelWeightWithWastageKg ?? extractorData.totalSteelWeightKg ?? 0).toFixed(2)} kg`, tone: 'text-cyan-300' },
+                        { label: 'Steel Tonnes', value: `${(extractorData.totalSteelTonnes ?? ((extractorData.totalSteelWeightWithWastageKg ?? extractorData.totalSteelWeightKg ?? 0) / 1000)).toFixed(3)} t`, tone: 'text-amber-300' },
+                        { label: 'RCC Volume', value: `${(extractorData.totalRCCVolumeM3 ?? 0).toFixed(2)} m³`, tone: 'text-emerald-300' },
+                        { label: 'Shuttering', value: `${(extractorData.totalShutteringAreaM2 ?? 0).toFixed(2)} m²`, tone: 'text-violet-300' },
+                      ].map((card) => (
+                        <div key={card.label} className="rounded-lg border border-neutral-800 bg-gradient-to-br from-neutral-950 to-neutral-900 p-4 shadow-inner shadow-neutral-950/50">
+                          <p className="text-[10px] uppercase tracking-[0.18em] text-neutral-500">{card.label}</p>
+                          <p className={`mt-3 text-2xl font-bold font-mono ${card.tone}`}>{card.value}</p>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="mt-6 grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
+                      <div className="rounded-lg border border-neutral-800 bg-neutral-950/40 p-4">
+                        <p className="text-[10px] uppercase tracking-[0.18em] text-neutral-500">Imported file details</p>
+                        <div className="mt-3 space-y-2 text-sm text-neutral-300">
+                          <div className="flex justify-between gap-4 border-b border-neutral-800 pb-2"><span>Project</span><span className="font-medium text-neutral-100">{extractorData.projectName || 'StructoBBS project'}</span></div>
+                          <div className="flex justify-between gap-4 border-b border-neutral-800 pb-2"><span>Code</span><span className="font-medium text-neutral-100">{extractorData.projectCode || 'N/A'}</span></div>
+                          <div className="flex justify-between gap-4 border-b border-neutral-800 pb-2"><span>Exported</span><span className="font-medium text-neutral-100">{extractorData.exportTimestamp ? new Date(extractorData.exportTimestamp).toLocaleString() : 'N/A'}</span></div>
+                          <div className="flex justify-between gap-4"><span>PCC</span><span className="font-medium text-neutral-100">{(extractorData.totalPCCVolumeM3 ?? 0).toFixed(2)} m³</span></div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-neutral-800 bg-neutral-950/40 p-4">
+                        <p className="text-[10px] uppercase tracking-[0.18em] text-neutral-500">Loaded files</p>
+                        <ul className="mt-3 space-y-2">
+                          {extractorFiles.map((file, index) => (
+                            <li key={`${file.name}-${index}`} className="flex items-center justify-between gap-3 rounded border border-neutral-800 bg-neutral-900 p-2">
+                              <span className="truncate font-mono text-[11px] text-neutral-300">{file.name}</span>
+                              <span className="text-[10px] uppercase text-neutral-500">{file.type || 'file'}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+            </div>
+          )}
+
+          {activeView === 'rectification' && (
+            <RectificationView
+              project={currentProject}
+              onNavigateToCadForRectification={handleNavigateToCadForRectification}
+              onUpdateTickets={handleUpdateTickets}
+              onViewTicketOnCad={handleViewTicketOnCad}
+            />
+          )}
+
+          {(activeView === 'store' || activeView === 'materials' || activeView === 'drawing-register') && (
+            <div className="flex-1 overflow-y-auto bg-neutral-950 p-6 text-xs">
+              <section className="mx-auto max-w-4xl rounded-lg border border-neutral-800 bg-neutral-900 p-6">
+                <h2 className="text-base font-semibold text-neutral-100">
+                  {activeView === 'store'
+                    ? 'Store'
+                    : activeView === 'materials'
+                      ? 'Materials Received on Site'
+                      : 'Drawing Register'}
+                </h2>
+                <p className="mt-2 text-neutral-400">
+                  This workspace is reserved for {activeView === 'store'
+                    ? 'project store and inventory management.'
+                    : activeView === 'materials'
+                      ? 'tracking materials received at the site.'
+                      : 'tracking project drawings and their revisions.'}
+                </p>
+                <p className="mt-1 text-neutral-500">The page is not configured yet.</p>
+              </section>
+            </div>
           )}
         </main>
       </div>
@@ -799,6 +1906,7 @@ export default function App() {
         unitScaleFactor={activeDrawing?.unitScaleFactor || 1.0}
         existingElement={elementToEdit}
         onSaveElement={handleSaveElement}
+        onDeleteElement={handleDeleteElement}
       />
 
       <CadTakeoffModal
@@ -806,8 +1914,28 @@ export default function App() {
         floorId={activeFloor?.id || ''}
         floorName={activeFloor?.name || ''}
         drawingId={activeDrawing?.id}
+        blockworkHistory={cadTakeoffDraft ? (() => {
+          const wallEntityIds = new Set([
+            ...(cadTakeoffDraft.wallBoundaryEntityIds || []),
+            ...(cadTakeoffDraft.cadEntityId ? [cadTakeoffDraft.cadEntityId] : []),
+          ]);
+          return currentProject.dprRecords.filter((record) =>
+            record.workArea === activeWorkArea && record.floorId === cadTakeoffDraft.floorId &&
+            record.activity === 'Brickwork' && record.blockworkProgress &&
+            record.wallBoundaryEntityIds?.some((entityId) => wallEntityIds.has(entityId))
+          );
+        })() : []}
         onClose={() => setCadTakeoffDraft(null)}
         onSave={handleSaveCadTakeoff}
+      />
+
+      <SharedFolderModal
+        isOpen={isSharedFolderModalOpen}
+        onClose={() => setIsSharedFolderModalOpen(false)}
+        folderName={sharedFolderName || 'No folder selected'}
+        files={sharedFiles}
+        summary={sharedFolderSummary}
+        onSelectFolder={handleSharedFolderSelection}
       />
 
       {/* DWG Compatibility & Conversion Help Modal */}
@@ -827,6 +1955,31 @@ export default function App() {
           onImportElements={handleImportScannedElements}
         />
       )}
+
+      {/* Raise Rectification Ticket Modal */}
+      <RaiseTicketModal
+        isOpen={isRaiseTicketModalOpen}
+        onClose={() => {
+          setIsRaiseTicketModalOpen(false);
+          setRectificationDraft(null);
+          setRectificationTakeoffMode(null);
+        }}
+        onRaiseTicket={handleRaiseTicket}
+        initialActivity={rectificationTargetActivity || 'Block work'}
+        selectedFloor={activeFloor}
+        selectedEntity={selectedEntity}
+        selectedWallBoundary={selectedWallBoundary}
+        unitScaleFactor={activeDrawing?.unitScaleFactor || 1}
+        draft={rectificationDraft || undefined}
+      />
+
+      {/* Engineer Authentication Modal */}
+      <LoginModal
+        isOpen={isLoginModalOpen}
+        onSuccess={handleLoginSuccess}
+        onCancel={() => setIsLoginModalOpen(false)}
+        canClose={!!currentUser}
+      />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CadEntity, DrawingUnit } from '../../types/cad';
+import { CadDrawingData, CadEntity, DrawingUnit } from '../../types/cad';
 import { ConstructionActivityType, ConstructionElement, DPRRecord, FINISHING_ACTIVITY_SEQUENCE, Floor, Project } from '../../types/project';
 import { calculateElementQuantity, getRecommendedActivities } from '../../utils/quantityCalculator';
 import {
@@ -14,12 +14,14 @@ import {
   Layers,
   Edit2,
   Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface PropertiesSidebarProps {
   selectedEntity: CadEntity | null;
   selectedWallBoundary: CadEntity[];
   wallBoundaryRecords: DPRRecord[];
+  onOpenRaiseTicketModal?: () => void;
   onSaveWallProgress: (input: {
     entities: CadEntity[];
     activity: ConstructionActivityType;
@@ -29,6 +31,7 @@ interface PropertiesSidebarProps {
     remarks: string;
   }) => void;
   activeFloor: Floor | null;
+  drawing: CadDrawingData | null;
   project: Project;
   drawingUnits: DrawingUnit;
   unitScaleFactor: number;
@@ -49,12 +52,14 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
   wallBoundaryRecords,
   onSaveWallProgress,
   activeFloor,
+  drawing,
   project,
   drawingUnits,
   unitScaleFactor,
   onOpenClassifyModal,
   onAddToDpr,
   onDeleteElement,
+  onOpenRaiseTicketModal,
 }) => {
   // Find if selected CAD entity is already linked to a classified element
   const matchedElement = activeFloor?.elements.find(
@@ -67,8 +72,8 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
   React.useEffect(() => {
     if (matchedElement) {
       setActiveElement(matchedElement);
-    } else if (activeFloor && activeFloor.elements.length > 0 && !activeElement) {
-      setActiveElement(activeFloor.elements[0]);
+    } else {
+      setActiveElement(activeFloor?.elements[0] || null);
     }
   }, [matchedElement, activeFloor]);
 
@@ -188,6 +193,17 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
             >
               Save Wall Progress
             </button>
+
+            {onOpenRaiseTicketModal && (
+              <button
+                type="button"
+                onClick={onOpenRaiseTicketModal}
+                className="w-full rounded bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Raise a Ticket (Rectification)</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -213,11 +229,11 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
               <div className="flex justify-between items-center">
                 <span className="text-neutral-500">Layer:</span>
                 <div className="flex items-center gap-1.5 font-mono text-neutral-200">
-                  {activeFloor?.drawing?.layers?.[selectedEntity.layer] && (
+                  {drawing?.layers?.[selectedEntity.layer] && (
                     <span
                       className="w-2.5 h-2.5 rounded-xs shrink-0 border border-white/20"
-                      style={{ backgroundColor: activeFloor.drawing.layers[selectedEntity.layer].color }}
-                      title={`Layer color: ${activeFloor.drawing.layers[selectedEntity.layer].color}`}
+                      style={{ backgroundColor: drawing.layers[selectedEntity.layer].color }}
+                      title={`Layer color: ${drawing.layers[selectedEntity.layer].color}`}
                     />
                   )}
                   <span>{selectedEntity.layer}</span>
@@ -262,6 +278,17 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
                   <PlusCircle className="w-3.5 h-3.5" />
                   <span>{matchedElement ? 'Edit Linked Element' : 'Classify as Element'}</span>
                 </button>
+
+                {onOpenRaiseTicketModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenRaiseTicketModal}
+                    className="w-full mt-2 py-1.5 px-3 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 rounded font-semibold text-xs transition-colors flex items-center justify-center gap-1.5"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Raise a Ticket (Rectification)</span>
+                  </button>
+                )}
               </div>
             </div>
           ) : (

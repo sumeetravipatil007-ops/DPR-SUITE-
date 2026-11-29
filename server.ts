@@ -3,6 +3,7 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import DxfParser from 'dxf-parser';
@@ -12,10 +13,207 @@ const __dirname = path.dirname(__filename);
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const PROJECTS_FILE = path.resolve(DATA_DIR, 'projects.json');
+const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
+const AUTH_SECRET = process.env.AUTH_SECRET || 'dpr-cad-construction-auth-secret-2026';
 
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+// --- REAL-TIME LIVE SYNCHRONIZATION (Server-Sent Events) ---
+interface SyncClient {
+  id: string;
+  res: Response;
+  userName?: string;
+  userRole?: string;
+}
+
+const syncClients = new Set<SyncClient>();
+
+function broadcastSyncEvent(event: string, data: any, excludeClientId?: string) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  syncClients.forEach((client) => {
+    if (excludeClientId && client.id === excludeClientId) return;
+    try {
+      client.res.write(payload);
+    } catch (err) {
+      console.warn('Error writing SSE event to client:', err);
+    }
+  });
+}
+
+function broadcastOnlineEngineers() {
+  const activeEngineers = Array.from(syncClients)
+    .filter((c) => c.userName)
+    .map((c) => ({ id: c.id, name: c.userName, role: c.userRole }));
+  const uniqueEngineers = Array.from(
+    new Map(activeEngineers.map((e) => [e.name, e])).values()
+  );
+  broadcastSyncEvent('ENGINEERS_ONLINE', {
+    count: Math.max(syncClients.size, uniqueEngineers.length),
+    engineers: uniqueEngineers,
+  });
+}
+
+// Password hashing & token utilities
+function hashPassword(password: string, salt: string): string {
+  return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+}
+
+function generateToken(user: any): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      id: user.id,
+      username: user.username,
+      name: user.name,
+      role: user.role,
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days
+    })
+  ).toString('base64url');
+  const signature = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function verifyToken(token: string): any | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [payload, signature] = parts;
+    const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+    if (signature !== expectedSig) return null;
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (data.exp && data.exp < Date.now()) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+// Initial seed engineers matching contractor organization
+const DEFAULT_SEED_USERS = [
+  {
+    id: 'usr_pm',
+    username: 'sumeet.patil',
+    name: 'SUMEET PATIL',
+    role: 'Project Manager',
+    department: 'Site Operations & Project Management',
+    radioChannel: 'Radio Ch-2 (Site Ops)',
+    phone: '+91 98230 12345',
+    email: 'sumeet@patilconstruction.com',
+    avatarColor: 'cyan',
+    salt: 'salt_sumeet_2026',
+    passwordHash: hashPassword('patil123', 'salt_sumeet_2026'),
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'usr_pc',
+    username: 'rajesh.verma',
+    name: 'Er. Rajesh Verma',
+    role: 'Project Coordinator',
+    department: 'Contractor PMO & Client Coordination',
+    radioChannel: 'Radio Ch-1 (HQ Ops)',
+    phone: '+91 98221 54321',
+    email: 'rajesh.verma@patilconstruction.com',
+    avatarColor: 'amber',
+    salt: 'salt_rajesh_2026',
+    passwordHash: hashPassword('verma123', 'salt_rajesh_2026'),
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'usr_se_fin',
+    username: 'amit.saxena',
+    name: 'Er. Amit K. Saxena',
+    role: 'Senior Engineer (Finishes & Quality)',
+    department: 'Architectural & Finishes',
+    radioChannel: 'Radio Ch-4 (Finishes)',
+    phone: '+91 98213 67890',
+    email: 'amit.saxena@patilconstruction.com',
+    avatarColor: 'emerald',
+    salt: 'salt_amit_2026',
+    passwordHash: hashPassword('saxena123', 'salt_amit_2026'),
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'usr_se_rcc',
+    username: 'vikram.joshi',
+    name: 'Er. Vikram Joshi',
+    role: 'Senior Engineer (RCC & Structures)',
+    department: 'RCC & Structural Works',
+    radioChannel: 'Radio Ch-3 (RCC QA)',
+    phone: '+91 98234 78901',
+    email: 'vikram.joshi@patilconstruction.com',
+    avatarColor: 'violet',
+    salt: 'salt_vikram_2026',
+    passwordHash: hashPassword('joshi123', 'salt_vikram_2026'),
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'usr_site_eng',
+    username: 'suresh.reddy',
+    name: 'Er. Suresh Reddy',
+    role: 'Site Engineer',
+    department: 'Site Execution & Snagging',
+    radioChannel: 'Radio Ch-5 (Field)',
+    phone: '+91 98245 89012',
+    email: 'suresh.reddy@patilconstruction.com',
+    avatarColor: 'rose',
+    salt: 'salt_suresh_2026',
+    passwordHash: hashPassword('reddy123', 'salt_suresh_2026'),
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'usr_jr_eng',
+    username: 'ramesh.patel',
+    name: 'Er. Ramesh Patel',
+    role: 'Junior Site Engineer',
+    department: 'Field Verification & Daily Logs',
+    radioChannel: 'Radio Ch-6 (Field)',
+    phone: '+91 98256 90123',
+    email: 'ramesh.patel@patilconstruction.com',
+    avatarColor: 'blue',
+    salt: 'salt_ramesh_2026',
+    passwordHash: hashPassword('patel123', 'salt_ramesh_2026'),
+    createdAt: new Date().toISOString(),
+  },
+];
+
+// Helper to read users from disk
+function readUsersFromDisk(): any[] {
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const data = fs.readFileSync(USERS_FILE, 'utf-8');
+      const users = JSON.parse(data);
+      if (Array.isArray(users) && users.length > 0) return users;
+    }
+  } catch (err) {
+    console.error('Error reading users.json:', err);
+  }
+  // Initialize with seed users if file is missing
+  try {
+    writeUsersToDisk(DEFAULT_SEED_USERS);
+  } catch {}
+  return DEFAULT_SEED_USERS;
+}
+
+// Helper to save users to disk
+function writeUsersToDisk(users: any[]): void {
+  const temporaryFile = `${USERS_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporaryFile, JSON.stringify(users, null, 2), 'utf-8');
+    fs.renameSync(temporaryFile, USERS_FILE);
+  } catch (err) {
+    try {
+      fs.rmSync(temporaryFile, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
+// Sanitize user object for client response (remove passwordHash and salt)
+function sanitizeUser(user: any) {
+  const { passwordHash, salt, ...safeUser } = user;
+  return safeUser;
 }
 
 // Helper to read projects from disk
@@ -33,20 +231,28 @@ function readProjectsFromDisk(): any[] {
 
 // Helper to save projects to disk
 function writeProjectsToDisk(projects: any[]): void {
+  const temporaryFile = `${PROJECTS_FILE}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf-8');
+    fs.writeFileSync(temporaryFile, JSON.stringify(projects), 'utf-8');
+    fs.renameSync(temporaryFile, PROJECTS_FILE);
   } catch (err) {
-    console.error('Error writing projects.json:', err);
+    try {
+      fs.rmSync(temporaryFile, { force: true });
+    } catch (cleanupError) {
+      console.error('Error cleaning temporary project data file:', cleanupError);
+    }
+    throw err;
   }
 }
 
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const PORT = Number(process.env.PORT) || 3001;
+  const projectPayloadLimit = '250mb';
 
   // Middleware
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+  app.use(express.json({ limit: projectPayloadLimit }));
+  app.use(express.urlencoded({ extended: true, limit: projectPayloadLimit }));
 
   // --- REST API ROUTES (/api/*) ---
 
@@ -60,20 +266,209 @@ async function startServer() {
     });
   });
 
+  // --- AUTHENTICATION ROUTES (/api/auth/*) ---
+
+  // POST /api/auth/login - Login with username & password
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ success: false, error: 'Username and password are required.' });
+    }
+
+    const cleanUsername = String(username).trim().toLowerCase();
+    const users = readUsersFromDisk();
+    const user = users.find((u: any) => u.username.toLowerCase() === cleanUsername);
+
+    if (!user) {
+      return res.status(401).json({ success: false, error: 'Invalid username or password.' });
+    }
+
+    const calculatedHash = hashPassword(String(password), user.salt);
+    if (calculatedHash !== user.passwordHash) {
+      return res.status(401).json({ success: false, error: 'Invalid username or password.' });
+    }
+
+    const token = generateToken(user);
+    res.json({
+      success: true,
+      message: `Welcome back, ${user.name}!`,
+      user: sanitizeUser(user),
+      token,
+    });
+  });
+
+  // POST /api/auth/register - Create new engineer account
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const { username, password, name, role, department, radioChannel, phone, email } = req.body;
+
+    if (!username || !password || !name) {
+      return res.status(400).json({ success: false, error: 'Username, password, and full name are required.' });
+    }
+
+    const cleanUsername = String(username).trim().toLowerCase();
+    if (cleanUsername.length < 3) {
+      return res.status(400).json({ success: false, error: 'Username must be at least 3 characters.' });
+    }
+    if (String(password).length < 5) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 5 characters.' });
+    }
+
+    const users = readUsersFromDisk();
+    if (users.some((u: any) => u.username.toLowerCase() === cleanUsername)) {
+      return res.status(409).json({ success: false, error: 'This username is already taken. Please pick another.' });
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPassword(String(password), salt);
+    const colors = ['cyan', 'amber', 'emerald', 'violet', 'rose', 'blue', 'teal'];
+    const randomColor = colors[Math.floor(Math.random() * colors.length)];
+
+    const newUser = {
+      id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      username: cleanUsername,
+      name: String(name).trim(),
+      role: role || 'Site Engineer',
+      department: department || 'Site Execution',
+      radioChannel: radioChannel || 'Radio Ch-2 (Site Ops)',
+      phone: phone || '',
+      email: email || '',
+      avatarColor: randomColor,
+      salt,
+      passwordHash,
+      createdAt: new Date().toISOString(),
+    };
+
+    users.push(newUser);
+    try {
+      writeUsersToDisk(users);
+    } catch (err) {
+      console.error('Error saving new user:', err);
+      return res.status(500).json({ success: false, error: 'Failed to create user account on server.' });
+    }
+
+    const token = generateToken(newUser);
+    res.status(201).json({
+      success: true,
+      message: `Account created successfully for ${newUser.name}!`,
+      user: sanitizeUser(newUser),
+      token,
+    });
+  });
+
+  // GET /api/auth/me - Verify current session token
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : (req.query.token as string);
+
+    if (!token) {
+      return res.status(401).json({ success: false, error: 'No authorization token provided.' });
+    }
+
+    const decoded = verifyToken(token);
+    if (!decoded) {
+      return res.status(401).json({ success: false, error: 'Invalid or expired session token.' });
+    }
+
+    const users = readUsersFromDisk();
+    const user = users.find((u: any) => u.id === decoded.id);
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User profile not found.' });
+    }
+
+    res.json({
+      success: true,
+      user: sanitizeUser(user),
+    });
+  });
+
+  // GET /api/auth/users - List team engineers (sanitized)
+  app.get('/api/auth/users', (req: Request, res: Response) => {
+    const users = readUsersFromDisk();
+    res.json({
+      success: true,
+      count: users.length,
+      users: users.map(sanitizeUser),
+    });
+  });
+
+  // --- REAL-TIME LIVE SYNCHRONIZATION API (/api/sync/*) ---
+
+  // GET /api/sync/events - Server-Sent Events stream for instant multi-user synchronization
+  app.get('/api/sync/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const userName = (req.query.userName as string) || undefined;
+    const userRole = (req.query.userRole as string) || undefined;
+
+    const client: SyncClient = {
+      id: clientId,
+      res,
+      userName,
+      userRole,
+    };
+
+    syncClients.add(client);
+    console.log(`[LiveSync] Engineer connected: ${userName || 'Anonymous'} (${clientId}). Active clients: ${syncClients.size}`);
+
+    // Send connected confirmation with client ID
+    res.write(`event: CONNECTED\ndata: ${JSON.stringify({ clientId, timestamp: new Date().toISOString() })}\n\n`);
+
+    // Broadcast updated online roster
+    broadcastOnlineEngineers();
+
+    // Heartbeat every 25 seconds to keep connection alive
+    const heartbeatTimer = setInterval(() => {
+      try {
+        res.write(`: heartbeat\n\n`);
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeatTimer);
+      syncClients.delete(client);
+      console.log(`[LiveSync] Client disconnected: ${clientId}. Remaining clients: ${syncClients.size}`);
+      broadcastOnlineEngineers();
+    });
+  });
+
   // GET /api/projects - list all projects
   app.get('/api/projects', (req: Request, res: Response) => {
     const projects = readProjectsFromDisk();
     res.json({ success: true, count: projects.length, data: projects });
   });
 
-  // POST /api/projects - save or sync all projects
+  // POST /api/projects - save or sync all projects (with live broadcast)
   app.post('/api/projects', (req: Request, res: Response) => {
-    const { projects } = req.body;
+    const { projects, updater, clientId } = req.body;
     if (!Array.isArray(projects)) {
       return res.status(400).json({ success: false, error: 'projects array required' });
     }
-    writeProjectsToDisk(projects);
-    res.json({ success: true, count: projects.length, message: 'Projects saved successfully' });
+    try {
+      writeProjectsToDisk(projects);
+      // Real-time broadcast to all other connected engineers!
+      broadcastSyncEvent(
+        'PROJECT_UPDATED',
+        {
+          projects,
+          updater: updater || { name: 'A team engineer', role: 'Engineer' },
+          timestamp: new Date().toISOString(),
+        },
+        clientId
+      );
+    } catch (err) {
+      console.error('Error writing projects.json:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save projects to disk' });
+    }
+    res.json({ success: true, count: projects.length, message: 'Projects saved and synchronized' });
   });
 
   // GET /api/projects/:id - get single project
@@ -86,7 +481,7 @@ async function startServer() {
     res.json({ success: true, data: proj });
   });
 
-  // POST /api/projects/:id/dpr - append DPR record
+  // POST /api/projects/:id/dpr - append DPR record (with live broadcast)
   app.post('/api/projects/:id/dpr', (req: Request, res: Response) => {
     const projects = readProjectsFromDisk();
     const projectIndex = projects.findIndex((p: any) => p.id === req.params.id);
@@ -101,7 +496,17 @@ async function startServer() {
 
     projects[projectIndex].dprRecords = [newRecord, ...(projects[projectIndex].dprRecords || [])];
     projects[projectIndex].updatedAt = new Date().toISOString();
-    writeProjectsToDisk(projects);
+    try {
+      writeProjectsToDisk(projects);
+      broadcastSyncEvent('PROJECT_UPDATED', {
+        projects,
+        updater: { name: newRecord.engineerName || 'Site Engineer', role: 'DPR Execution' },
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('Error writing projects.json:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save DPR record to disk' });
+    }
 
     res.json({ success: true, data: newRecord });
   });

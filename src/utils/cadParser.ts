@@ -21,6 +21,7 @@ import {
   buildSpatialIndex,
 } from './cadGeometry';
 import { getAciColor, suggestLayerColor } from './dxfColors';
+import { parseDxfWithCadEngine } from './cadEngineAdapter';
 
 export function getUnitScaleFactor(unit: DrawingUnit): number {
   switch (unit) {
@@ -36,11 +37,32 @@ export function getUnitScaleFactor(unit: DrawingUnit): number {
 /**
  * Sanitizes DXF group codes to prevent common parser strictness failures
  */
-function sanitizeDxf(dxf: string): string {
+export function sanitizeDxf(dxf: string): string {
   if (!dxf) return '';
-  let cleaned = dxf.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  // Fix LINE entity where point 2 Y-coordinate code was set to 20 instead of 21:
+
+  // 1. Detect AutoCAD Binary DXF sentinel and inform the caller
+  if (dxf.startsWith('AutoCAD Binary DXF')) {
+    throw new Error('AutoCAD Binary DXF format detected. Please export or convert your CAD drawing to standard ASCII DXF format.');
+  }
+
+  // 2. Strip UTF-8 Byte Order Mark (BOM \uFEFF)
+  let cleaned = dxf.charCodeAt(0) === 0xFEFF ? dxf.slice(1) : dxf;
+
+  // 3. Normalize all line breaks to \n
+  cleaned = cleaned.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // 4. Fix LINE entity where point 2 Y-coordinate code was set to 20 instead of 21:
   cleaned = cleaned.replace(/(11\n[^\n]+\n)20(\n)/g, '$121$2');
+
+  // 5. Clean standalone DXF 999 comment lines that break strict table parsers
+  cleaned = cleaned.replace(/^999\n[^\n]*\n/gm, '');
+
+  // 6. Ensure file properly terminates with 0\nEOF
+  const trimmed = cleaned.trimEnd();
+  if (!trimmed.endsWith('0\nEOF') && !trimmed.endsWith('0\n EOF') && !trimmed.endsWith('0 \nEOF')) {
+    cleaned = `${trimmed}\n0\nEOF\n`;
+  }
+
   return cleaned;
 }
 
@@ -66,22 +88,47 @@ export const STANDARD_CAD_LINETYPES: Record<string, CadLinetype> = {
 };
 
 /**
- * Cleans MTEXT formatting control codes (e.g. \P, \f, \H, \W, \C, %%c, %%d, %%p)
+ * Cleans MTEXT formatting control codes (e.g. \P, \X, \f, \H, \W, \C, \U+XXXX, %%c, %%d, %%p)
  */
 export function cleanDxfText(raw: string): string {
   if (!raw) return '';
   let s = String(raw);
+
+  // 1. Standard AutoCAD percent escape codes
   s = s.replace(/%%c/gi, 'Ø')
        .replace(/%%d/gi, '°')
        .replace(/%%p/gi, '±')
        .replace(/%%u/gi, '')
        .replace(/%%o/gi, '');
+
+  // 2. AutoCAD Unicode character escapes \U+XXXX or \u+xxxx
+  s = s.replace(/\\U\+([0-9A-Fa-f]{4})/gi, (_, hex) => {
+    try {
+      return String.fromCharCode(parseInt(hex, 16));
+    } catch {
+      return '';
+    }
+  });
+
+  // 3. Newline codes (\P = hard break, \X = dimension text break)
   s = s.replace(/\\P/gi, '\n');
+  s = s.replace(/\\X/gi, ' ');
+
+  // 4. AutoCAD font, color, tracking, alignment, and formatting overrides:
+  // e.g. \fArial|b0|i0|c0|p34;, \H1.5;, \W0.8;, \C3;, \A1;, \Q15;, \T0.1;
   s = s.replace(/\\[A-Za-z][^;]*;/g, '');
-  s = s.replace(/\\S([^;^/]+)[\^/]([^;]*);/g, '$1/$2');
+
+  // 5. Text toggles: \L (underline on), \l (underline off), \O (overline), \o, \K (strikeout), \k
+  s = s.replace(/\\[LlOoKk]/g, '');
+
+  // 6. Stacked fractions: \S1/2; or \S1^2; or \S+0.05^-0.02;
+  s = s.replace(/\\S([^;^/#]+)[\^/#]([^;]*);/g, '$1/$2');
+
+  // 7. Non-breaking spaces, braces, and escaped backslashes
+  s = s.replace(/\\~/g, ' ');
   s = s.replace(/[{}]/g, '');
   s = s.replace(/\\\\/g, '\\').replace(/\\\{/g, '{').replace(/\\\}/g, '}');
-  s = s.replace(/\\~/g, ' ');
+
   return s.trim();
 }
 
@@ -178,193 +225,635 @@ const sampleSpline = (entity: any, sampleCount = 96): CadPoint[] => {
   return Array.from({ length: sampleCount + 1 }, (_, index) => evaluate(minT + (maxT - minT) * index / sampleCount));
 };
 
-const extractLeaderEntities = (dxf: string): any[] => {
+export interface DxfGroup {
+  code: number;
+  value: string;
+}
+
+/**
+ * Tokenizes a DXF string into (groupCode, value) pairs efficiently in a single pass.
+ */
+export function tokenizeDxf(dxf: string): DxfGroup[] {
   const lines = dxf.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const groups: { code: number; value: string }[] = [];
+  const groups: DxfGroup[] = [];
   for (let index = 0; index + 1 < lines.length; index += 2) {
-    const code = Number(lines[index].trim());
-    if (Number.isFinite(code)) groups.push({ code, value: lines[index + 1].trim() });
+    const code = parseInt(lines[index].trim(), 10);
+    if (!Number.isNaN(code)) {
+      groups.push({ code, value: lines[index + 1].trim() });
+    }
   }
+  return groups;
+}
+
+const extractLeaderEntities = (groups: DxfGroup[]): any[] => {
   const leaders: any[] = [];
   let section = '';
   for (let index = 0; index < groups.length;) {
     const group = groups[index];
-    if (group.code === 0 && group.value === 'SECTION' && groups[index + 1]?.code === 2) {
-      section = groups[index + 1].value;
+    if (group.code === 0 && group.value.toUpperCase() === 'SECTION' && groups[index + 1]?.code === 2) {
+      section = groups[index + 1].value.toUpperCase();
       index += 2;
       continue;
     }
-    if (group.code === 0 && group.value === 'ENDSEC') {
+    if (group.code === 0 && group.value.toUpperCase() === 'ENDSEC') {
       section = '';
       index++;
       continue;
     }
-    if (section !== 'ENTITIES' || group.code !== 0 || group.value !== 'LEADER') {
+    if (section !== 'ENTITIES' || group.code !== 0) {
       index++;
       continue;
     }
-    const leader: any = { type: 'LEADER', vertices: [] };
-    const entityGroups: typeof groups = [];
+
+    const typeUpper = group.value.toUpperCase();
+    if (typeUpper !== 'LEADER' && typeUpper !== 'MULTILEADER' && typeUpper !== 'MLEADER') {
+      index++;
+      continue;
+    }
+
+    const leader: any = { type: typeUpper === 'LEADER' ? 'LEADER' : 'MULTILEADER', vertices: [] };
+    const entityGroups: DxfGroup[] = [];
     index++;
     while (index < groups.length && groups[index].code !== 0) entityGroups.push(groups[index++]);
+
     const xs = entityGroups.filter((item) => item.code === 10).map((item) => Number(item.value));
     const ys = entityGroups.filter((item) => item.code === 20).map((item) => Number(item.value));
     const zs = entityGroups.filter((item) => item.code === 30).map((item) => Number(item.value));
     leader.vertices = xs.map((x, pointIndex) => ({ x, y: ys[pointIndex] || 0, z: zs[pointIndex] || 0 }));
+
+    let mtextContent = '';
     for (const item of entityGroups) {
       if (item.code === 5) leader.handle = item.value;
       if (item.code === 8) leader.layer = item.value;
       if (item.code === 62) leader.colorIndex = Number(item.value);
       if (item.code === 420) leader.trueColor = Number(item.value);
       if (item.code === 60) leader.visible = Number(item.value) === 0;
+      if (item.code === 304 || item.code === 1) mtextContent += item.value;
     }
+    if (mtextContent) leader.text = cleanDxfText(mtextContent);
+
     if (leader.vertices.length >= 2) leaders.push(leader);
   }
   return leaders;
 };
 
-const extractHatchBoundaries = (dxf: string): any[] => {
-  const lines = dxf.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const groups: { code: number; value: string }[] = [];
-  for (let index = 0; index + 1 < lines.length; index += 2) {
-    const code = Number(lines[index].trim());
-    if (Number.isFinite(code)) groups.push({ code, value: lines[index + 1].trim() });
-  }
+const extractHatchBoundaries = (groups: DxfGroup[]): any[] => {
   const boundaries: any[] = [];
   let section = '';
   for (let index = 0; index < groups.length;) {
-    if (groups[index].code === 0 && groups[index].value === 'SECTION' && groups[index + 1]?.code === 2) {
-      section = groups[index + 1].value;
+    const group = groups[index];
+    if (group.code === 0 && group.value.toUpperCase() === 'SECTION' && groups[index + 1]?.code === 2) {
+      section = groups[index + 1].value.toUpperCase();
       index += 2;
       continue;
     }
-    if (groups[index].code === 0 && groups[index].value === 'ENDSEC') {
+    if (group.code === 0 && group.value.toUpperCase() === 'ENDSEC') {
       section = '';
       index++;
       continue;
     }
-    if (section !== 'ENTITIES' || groups[index].code !== 0 || groups[index].value !== 'HATCH') {
+    if ((section !== 'ENTITIES' && section !== 'BLOCKS') || group.code !== 0 || group.value.toUpperCase() !== 'HATCH') {
       index++;
       continue;
     }
 
-    const entityGroups: typeof groups = [];
+    const entityGroups: DxfGroup[] = [];
     index++;
     while (index < groups.length && groups[index].code !== 0) entityGroups.push(groups[index++]);
-    const layer = entityGroups.find((group) => group.code === 8)?.value || '0';
-    const handle = entityGroups.find((group) => group.code === 5)?.value || `hatch_${boundaries.length}`;
-    let loopIndex = 0;
+    const getValue = (code: number, fallback = '') => entityGroups.find((g) => g.code === code)?.value ?? fallback;
+    const layer = getValue(8, '0');
+    const handle = getValue(5, `hatch_${boundaries.length}`);
+    const loops: any[][] = [];
+    const patternLines: { angle: number; origin: { x: number; y: number }; offset: { x: number; y: number }; dashes: number[] }[] = [];
+    const loopStarts = entityGroups.flatMap((g, gIdx) => g.code === 92 ? [gIdx] : []);
 
-    for (let groupIndex = 0; groupIndex < entityGroups.length; groupIndex++) {
-      if (entityGroups[groupIndex].code !== 92) continue;
-      const pathFlags = Number(entityGroups[groupIndex].value);
-      const vertexCountIndex = entityGroups.findIndex((group, candidateIndex) => candidateIndex > groupIndex && group.code === 93);
-      if (vertexCountIndex < 0) continue;
-      const vertexCount = Number(entityGroups[vertexCountIndex].value);
-      if (!Number.isFinite(vertexCount) || vertexCount <= 0) continue;
+    for (let loopNumber = 0; loopNumber < loopStarts.length; loopNumber++) {
+      const start = loopStarts[loopNumber];
+      const end = loopStarts[loopNumber + 1] ?? entityGroups.length;
+      const loopGroups = entityGroups.slice(start, end);
+      const pathFlags = Number(loopGroups[0].value);
+      const countIndex = loopGroups.findIndex((g) => g.code === 93);
+      if (countIndex < 0) continue;
+      const edgeCount = Number(loopGroups[countIndex].value);
+      if (!Number.isFinite(edgeCount) || edgeCount <= 0) continue;
 
       if ((pathFlags & 2) !== 0) {
+        // Polyline boundary path
+        const vertexGroups = loopGroups.slice(countIndex + 1);
         const vertices: any[] = [];
-        let current: any = null;
-        for (let vertexIndex = vertexCountIndex + 1; vertexIndex < entityGroups.length && vertices.length < vertexCount; vertexIndex++) {
-          const item = entityGroups[vertexIndex];
-          if (item.code === 10) {
-            if (current?.y !== undefined) vertices.push(current);
-            current = { x: Number(item.value), bulge: 0 };
-          } else if (current && item.code === 20) {
-            current.y = Number(item.value);
-          } else if (current && item.code === 42) {
-            current.bulge = Number(item.value);
-          } else if (item.code === 92) {
-            break;
+        for (let vIdx = 0; vIdx < vertexGroups.length;) {
+          if (vertexGroups[vIdx].code !== 10) { vIdx++; continue; }
+          const x = Number(vertexGroups[vIdx++].value);
+          let y: number | undefined;
+          let bulge = 0;
+          while (vIdx < vertexGroups.length && vertexGroups[vIdx].code !== 10) {
+            const item = vertexGroups[vIdx++];
+            if (item.code === 20) y = Number(item.value);
+            if (item.code === 42) bulge = Number(item.value);
+          }
+          if (y !== undefined) vertices.push({ x, y, bulge });
+          if (vertices.length >= edgeCount) break;
+        }
+        if (vertices.length >= 2) loops.push(vertices);
+        continue;
+      }
+
+      // Non-polyline boundary edges
+      const edges: DxfGroup[][] = [];
+      for (let edgeIndex = countIndex + 1; edgeIndex < loopGroups.length;) {
+        if (loopGroups[edgeIndex].code !== 72) { edgeIndex++; continue; }
+        const edgeStart = edgeIndex++;
+        while (edgeIndex < loopGroups.length && loopGroups[edgeIndex].code !== 72) edgeIndex++;
+        edges.push(loopGroups.slice(edgeStart, edgeIndex));
+        if (edges.length >= edgeCount) break;
+      }
+      const vertices: any[] = [];
+      for (const edge of edges) {
+        const edgeType = Number(edge[0].value);
+        const values = new Map<number, number[]>();
+        edge.slice(1).forEach((g) => values.set(g.code, [...(values.get(g.code) || []), Number(g.value)]));
+        const value = (code: number, idx = 0) => values.get(code)?.[idx];
+        if (edgeType === 1) {
+          // Line edge
+          const startPoint = { x: value(10), y: value(20) };
+          const endPoint = { x: value(11), y: value(21) };
+          if (Number.isFinite(startPoint.x) && Number.isFinite(startPoint.y) && Number.isFinite(endPoint.x) && Number.isFinite(endPoint.y)) {
+            if (!vertices.length) vertices.push(startPoint);
+            vertices.push(endPoint);
+          }
+        } else if (edgeType === 2) {
+          // Circular Arc edge
+          const centerX = value(10);
+          const centerY = value(20);
+          const radius = value(40);
+          if (centerX === undefined || centerY === undefined || radius === undefined || !Number.isFinite(radius)) continue;
+          const center = { x: centerX, y: centerY };
+          const startAngle = (value(50) || 0) * Math.PI / 180;
+          let endAngle = (value(51) || 0) * Math.PI / 180;
+          const counterClockwise = value(73) === 0;
+          if (counterClockwise) while (endAngle >= startAngle) endAngle -= Math.PI * 2;
+          else while (endAngle <= startAngle) endAngle += Math.PI * 2;
+          const sweep = endAngle - startAngle;
+          const segmentCount = Math.max(4, Math.ceil(Math.abs(sweep) / (Math.PI / 24)));
+          for (let pointIndex = 0; pointIndex <= segmentCount; pointIndex++) {
+            const angle = startAngle + sweep * pointIndex / segmentCount;
+            const point = { x: center.x + Math.cos(angle) * radius, y: center.y + Math.sin(angle) * radius };
+            if (!vertices.length || pointIndex > 0) vertices.push(point);
           }
         }
-        if (current?.y !== undefined && vertices.length < vertexCount) vertices.push(current);
-        if (vertices.length >= 2) {
-          const flags = Number(entityGroups.slice(vertexCountIndex + 1).find((item) => item.code === 73)?.value || 1);
-          boundaries.push({ type: 'LWPOLYLINE', handle: `${handle}_loop_${loopIndex++}`, layer, vertices, shape: flags !== 0, closed: flags !== 0, sourceType: 'HATCH' });
-        }
-      } else {
-        let edgesRead = 0;
-        for (let edgeIndex = vertexCountIndex + 1; edgeIndex < entityGroups.length && edgesRead < vertexCount; edgeIndex++) {
-          if (entityGroups[edgeIndex].code !== 72) continue;
-          const edgeType = Number(entityGroups[edgeIndex].value);
-          edgesRead++;
-          if (edgeType !== 1) continue;
-          const edgeGroups = entityGroups.slice(edgeIndex + 1).slice(0, 4);
-          const coordinates = new Map<number, number>();
-          edgeGroups.forEach((item) => coordinates.set(item.code, Number(item.value)));
-          if (![10, 20, 11, 21].every((code) => coordinates.has(code))) continue;
-          boundaries.push({
-            type: 'LINE',
-            handle: `${handle}_edge_${loopIndex++}`,
-            layer,
-            vertices: [
-              { x: coordinates.get(10), y: coordinates.get(20) },
-              { x: coordinates.get(11), y: coordinates.get(21) },
-            ],
-            sourceType: 'HATCH',
-          });
-        }
       }
+      if (vertices.length >= 3) loops.push(vertices);
+    }
+
+    let patternLineIndex = entityGroups.findIndex((g) => g.code === 78);
+    const patternLineCount = Number(entityGroups[patternLineIndex]?.value || 0);
+    if (patternLineIndex >= 0) {
+      patternLineIndex++;
+      for (let lineIndex = 0; lineIndex < patternLineCount && patternLineIndex < entityGroups.length; lineIndex++) {
+        while (patternLineIndex < entityGroups.length && entityGroups[patternLineIndex].code !== 53) patternLineIndex++;
+        if (patternLineIndex >= entityGroups.length) break;
+        const angle = Number(entityGroups[patternLineIndex++].value);
+        const lineValues = new Map<number, number[]>();
+        while (patternLineIndex < entityGroups.length && entityGroups[patternLineIndex].code !== 53) {
+          const item = entityGroups[patternLineIndex++];
+          lineValues.set(item.code, [...(lineValues.get(item.code) || []), Number(item.value)]);
+        }
+        const getLineValue = (code: number, itemIndex = 0) => lineValues.get(code)?.[itemIndex] || 0;
+        const dashCount = Number(lineValues.get(79)?.[0] || 0);
+        patternLines.push({
+          angle,
+          origin: { x: getLineValue(43), y: getLineValue(44) },
+          offset: { x: getLineValue(45), y: getLineValue(46) },
+          dashes: (lineValues.get(49) || []).slice(0, dashCount),
+        });
+      }
+    }
+
+    if (loops.length) {
+      boundaries.push({
+        type: 'HATCH',
+        handle,
+        layer,
+        colorIndex: Number(getValue(62, '256')),
+        trueColor: Number(getValue(420, '0')) || undefined,
+        hatchSolid: Number(getValue(70, '0')) === 1,
+        hatchAngle: Number(getValue(52, '0')) || 0,
+        hatchScale: Number(getValue(41, '1')) || 1,
+        hatchPatternLines: patternLines,
+        hatchLoops: loops,
+        sourceType: 'HATCH',
+      });
     }
   }
   return boundaries;
 };
 
-const extractLayerTrueColors = (dxf: string): Record<string, string> => {
-  const lines = dxf.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const groups: { code: number; value: string }[] = [];
-  for (let index = 0; index + 1 < lines.length; index += 2) {
-    const code = Number(lines[index].trim());
-    if (Number.isFinite(code)) groups.push({ code, value: lines[index + 1].trim() });
-  }
-  const colors: Record<string, string> = {};
+const extractLayerMetadata = (groups: DxfGroup[]): {
+  trueColors: Record<string, string>;
+  linetypes: Record<string, string>;
+  lineweights: Record<string, number>;
+  visibility: Record<string, boolean>;
+} => {
+  const trueColors: Record<string, string> = {};
+  const linetypes: Record<string, string> = {};
+  const lineweights: Record<string, number> = {};
+  const visibility: Record<string, boolean> = {};
+
   let section = '';
   let inLayerTable = false;
   let layerName = '';
   for (let index = 0; index < groups.length; index++) {
     const group = groups[index];
-    if (group.code === 0 && group.value === 'SECTION' && groups[index + 1]?.code === 2) {
-      section = groups[index + 1].value;
+    if (group.code === 0 && group.value.toUpperCase() === 'SECTION' && groups[index + 1]?.code === 2) {
+      section = groups[index + 1].value.toUpperCase();
       index++;
       continue;
     }
-    if (group.code === 0 && group.value === 'ENDSEC') {
+    if (group.code === 0 && group.value.toUpperCase() === 'ENDSEC') {
       section = '';
       inLayerTable = false;
       continue;
     }
     if (section !== 'TABLES') continue;
-    if (group.code === 0 && group.value === 'TABLE' && groups[index + 1]?.value === 'LAYER') {
+    if (group.code === 0 && group.value.toUpperCase() === 'TABLE' && groups[index + 1]?.value?.toUpperCase() === 'LAYER') {
       inLayerTable = true;
       index++;
       continue;
     }
     if (!inLayerTable) continue;
-    if (group.code === 0 && group.value === 'ENDTAB') {
+    if (group.code === 0 && group.value.toUpperCase() === 'ENDTAB') {
       inLayerTable = false;
       continue;
     }
-    if (group.code === 0 && group.value === 'LAYER') {
+    if (group.code === 0 && group.value.toUpperCase() === 'LAYER') {
       layerName = '';
       continue;
     }
     if (group.code === 2) layerName = group.value;
-    if (group.code === 420 && layerName) {
-      const color = trueColorHex(Number(group.value));
-      if (color) colors[layerName] = color;
+    if (layerName) {
+      if (group.code === 420) {
+        const color = trueColorHex(Number(group.value));
+        if (color) trueColors[layerName] = color;
+      }
+      if (group.code === 62) {
+        const c = Number(group.value);
+        if (c < 0) visibility[layerName] = false; // Negative = turned off in AutoCAD
+      }
+      if (group.code === 6) linetypes[layerName] = group.value;
+      if (group.code === 370) lineweights[layerName] = Number(group.value) / 100;
     }
   }
-  return colors;
+  return { trueColors, linetypes, lineweights, visibility };
 };
+
+/**
+ * Resilient Native DXF Fallback Parser: parses raw group code stream directly
+ * when standard parser fails on corrupt headers, proprietary proxies, or unknown objects.
+ */
+export function parseDxfNative(groups: DxfGroup[]): any {
+  const result: any = {
+    header: {},
+    tables: {
+      layer: { layers: {} },
+      lineType: { lineTypes: {} },
+      style: { styles: {} },
+    },
+    blocks: {},
+    entities: [],
+  };
+
+  let section = '';
+  let inTable = '';
+  let currentLayer: any = null;
+  let inBlock = false;
+  let currentBlock: any = null;
+
+  for (let i = 0; i < groups.length; ) {
+    const g = groups[i];
+
+    if (g.code === 0 && g.value.toUpperCase() === 'SECTION') {
+      section = groups[i + 1]?.code === 2 ? groups[i + 1].value.toUpperCase() : '';
+      i += 2;
+      continue;
+    }
+    if (g.code === 0 && g.value.toUpperCase() === 'ENDSEC') {
+      section = '';
+      inTable = '';
+      inBlock = false;
+      i++;
+      continue;
+    }
+
+    // --- HEADER SECTION ---
+    if (section === 'HEADER') {
+      if (g.code === 9) {
+        const varName = g.value;
+        const valGroup = groups[i + 1];
+        if (valGroup) {
+          const num = Number(valGroup.value);
+          result.header[varName] = Number.isFinite(num) ? num : valGroup.value;
+        }
+      }
+      i++;
+      continue;
+    }
+
+    // --- TABLES SECTION ---
+    if (section === 'TABLES') {
+      if (g.code === 0 && g.value.toUpperCase() === 'TABLE') {
+        inTable = groups[i + 1]?.value?.toUpperCase() || '';
+        i += 2;
+        continue;
+      }
+      if (g.code === 0 && g.value.toUpperCase() === 'ENDTAB') {
+        inTable = '';
+        i++;
+        continue;
+      }
+      if (inTable === 'LAYER' && g.code === 0 && g.value.toUpperCase() === 'LAYER') {
+        currentLayer = { name: '', color: 7, flags: 0, visible: true };
+        i++;
+        while (i < groups.length && groups[i].code !== 0) {
+          const item = groups[i++];
+          if (item.code === 2) currentLayer.name = item.value;
+          if (item.code === 62) {
+            const col = Number(item.value);
+            currentLayer.color = Math.abs(col);
+            if (col < 0) currentLayer.visible = false;
+          }
+          if (item.code === 70) currentLayer.flags = Number(item.value);
+          if (item.code === 420) currentLayer.trueColor = Number(item.value);
+          if (item.code === 6) currentLayer.lineTypeName = item.value;
+        }
+        if (currentLayer.name) {
+          result.tables.layer.layers[currentLayer.name] = currentLayer;
+        }
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    // --- BLOCKS SECTION ---
+    if (section === 'BLOCKS') {
+      if (g.code === 0 && g.value.toUpperCase() === 'BLOCK') {
+        inBlock = true;
+        currentBlock = { name: '', position: { x: 0, y: 0, z: 0 }, entities: [] };
+        i++;
+        while (i < groups.length && groups[i].code !== 0) {
+          const item = groups[i++];
+          if (item.code === 2) currentBlock.name = item.value;
+          if (item.code === 10) currentBlock.position.x = Number(item.value) || 0;
+          if (item.code === 20) currentBlock.position.y = Number(item.value) || 0;
+          if (item.code === 30) currentBlock.position.z = Number(item.value) || 0;
+        }
+        continue;
+      }
+      if (g.code === 0 && g.value.toUpperCase() === 'ENDBLK') {
+        if (currentBlock && currentBlock.name) {
+          result.blocks[currentBlock.name] = currentBlock;
+        }
+        inBlock = false;
+        currentBlock = null;
+        i++;
+        continue;
+      }
+      if (inBlock && currentBlock && g.code === 0) {
+        const entType = g.value.toUpperCase();
+        const entGroups: DxfGroup[] = [];
+        i++;
+        while (i < groups.length && groups[i].code !== 0) entGroups.push(groups[i++]);
+        const parsedEnt = parseSingleEntityFromGroups(entType, entGroups);
+        if (parsedEnt) currentBlock.entities.push(parsedEnt);
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    // --- ENTITIES SECTION ---
+    if (section === 'ENTITIES' && g.code === 0) {
+      const entType = g.value.toUpperCase();
+      const entGroups: DxfGroup[] = [];
+      i++;
+      while (i < groups.length && groups[i].code !== 0) entGroups.push(groups[i++]);
+      const parsedEnt = parseSingleEntityFromGroups(entType, entGroups);
+      if (parsedEnt) result.entities.push(parsedEnt);
+      continue;
+    }
+
+    i++;
+  }
+
+  return result;
+}
+
+function parseSingleEntityFromGroups(type: string, groups: DxfGroup[]): any {
+  const getVal = (c: number, fb: any = undefined) => {
+    const found = groups.find((g) => g.code === c);
+    return found ? (Number.isFinite(Number(found.value)) ? Number(found.value) : found.value) : fb;
+  };
+  const getStr = (c: number, fb = '') => groups.find((g) => g.code === c)?.value ?? fb;
+  const layer = getStr(8, '0');
+  const handle = getStr(5, `nat_${Math.random().toString(36).substring(2, 8)}`);
+  const colorIndex = getVal(62, 256);
+  const trueColor = getVal(420, undefined);
+  const lineType = getStr(6, '');
+
+  switch (type) {
+    case 'LINE': {
+      return {
+        type: 'LINE',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        lineType,
+        vertices: [
+          { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+          { x: getVal(11, 0), y: getVal(21, 0), z: getVal(31, 0) },
+        ],
+      };
+    }
+
+    case 'POINT': {
+      return {
+        type: 'POINT',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        position: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+      };
+    }
+
+    case 'CIRCLE': {
+      return {
+        type: 'CIRCLE',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        center: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+        radius: getVal(40, 0),
+      };
+    }
+
+    case 'ARC': {
+      const sDeg = getVal(50, 0);
+      const eDeg = getVal(51, 360);
+      return {
+        type: 'ARC',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        center: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+        radius: getVal(40, 0),
+        startAngle: (sDeg * Math.PI) / 180,
+        endAngle: (eDeg * Math.PI) / 180,
+      };
+    }
+
+    case 'LWPOLYLINE': {
+      const closed = (getVal(70, 0) & 1) !== 0;
+      const vertices: any[] = [];
+      for (let i = 0; i < groups.length; ) {
+        if (groups[i].code === 10) {
+          const x = Number(groups[i++].value);
+          let y = 0;
+          let bulge = 0;
+          while (i < groups.length && groups[i].code !== 10) {
+            if (groups[i].code === 20) y = Number(groups[i].value);
+            if (groups[i].code === 42) bulge = Number(groups[i].value);
+            i++;
+          }
+          vertices.push({ x, y, bulge });
+        } else {
+          i++;
+        }
+      }
+      return {
+        type: 'LWPOLYLINE',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        lineType,
+        closed,
+        vertices,
+      };
+    }
+
+    case '3DFACE':
+    case 'SOLID':
+    case 'TRACE': {
+      return {
+        type,
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        vertices: [
+          { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+          { x: getVal(11, 0), y: getVal(21, 0), z: getVal(31, 0) },
+          { x: getVal(12, 0), y: getVal(22, 0), z: getVal(32, 0) },
+          { x: getVal(13, getVal(12, 0)), y: getVal(23, getVal(22, 0)), z: getVal(33, getVal(32, 0)) },
+        ],
+      };
+    }
+
+    case 'TEXT':
+    case 'MTEXT': {
+      let rawText = '';
+      groups.forEach((g) => {
+        if (g.code === 1 || g.code === 3) rawText += g.value;
+      });
+      return {
+        type,
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        text: rawText,
+        position: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+        textHeight: getVal(40, 1),
+        rotation: getVal(50, 0),
+      };
+    }
+
+    case 'INSERT': {
+      return {
+        type: 'INSERT',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        name: getStr(2),
+        position: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+        xScale: getVal(41, 1),
+        yScale: getVal(42, 1),
+        zScale: getVal(43, 1),
+        rotation: getVal(50, 0),
+      };
+    }
+
+    case 'DIMENSION': {
+      return {
+        type: 'DIMENSION',
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        block: getStr(2),
+        text: getStr(1),
+        actualMeasurement: getVal(42),
+        definitionPoint: { x: getVal(10, 0), y: getVal(20, 0) },
+        linearOrAngularPoint1: { x: getVal(13, 0), y: getVal(23, 0) },
+        linearOrAngularPoint2: { x: getVal(14, 0), y: getVal(24, 0) },
+      };
+    }
+
+    case 'RAY':
+    case 'XLINE': {
+      return {
+        type,
+        handle,
+        layer,
+        colorIndex,
+        trueColor,
+        basePoint: { x: getVal(10, 0), y: getVal(20, 0), z: getVal(30, 0) },
+        directionVector: { x: getVal(11, 1), y: getVal(21, 0), z: getVal(31, 0) },
+      };
+    }
+
+    default:
+      return null;
+  }
+}
 
 export function parseDxfString(
   dxfString: string,
   fileName: string,
   units: DrawingUnit = 'm'
 ): CadDrawingData {
-  const sanitized = sanitizeDxf(dxfString);
+  try {
+    const optimizedDrawing = parseDxfWithCadEngine(dxfString, fileName, units);
+    if (optimizedDrawing) return optimizedDrawing;
+  } catch (error) {
+    console.warn('Optimized CAD engine could not parse DXF; using compatibility parser:', error);
+  }
+
+  let sanitized = '';
+  try {
+    sanitized = sanitizeDxf(dxfString);
+  } catch (err: any) {
+    console.error('DXF Sanitization warning:', err);
+    sanitized = dxfString;
+  }
+
+  const tokenizedGroups = tokenizeDxf(sanitized || dxfString);
+  const layerMeta = extractLayerMetadata(tokenizedGroups);
   const parser = new DxfParser();
   let parsed: any = null;
 
@@ -375,28 +864,49 @@ export function parseDxfString(
     try {
       parsed = parser.parseSync(dxfString);
     } catch (fallbackErr: any) {
-      console.error('dxf-parser failed:', fallbackErr);
+      console.warn('dxf-parser failed, engaging native resilient parser:', fallbackErr);
+      try {
+        parsed = parseDxfNative(tokenizedGroups);
+      } catch (nativeErr: any) {
+        console.error('All DXF parsers failed:', nativeErr);
+      }
+    }
+  }
+
+  // If parsed is still null or has 0 entities while DXF string contains ENTITIES, rescue with native parser!
+  if (!parsed || (!parsed.entities?.length && dxfString.includes('ENTITIES'))) {
+    try {
+      const nativeRescue = parseDxfNative(tokenizedGroups);
+      if (nativeRescue && nativeRescue.entities?.length > 0) {
+        parsed = nativeRescue;
+      }
+    } catch (e) {
+      console.warn('Native parser rescue failed:', e);
     }
   }
 
   const layers: Record<string, CadLayer> = {};
-  const layerTrueColors = extractLayerTrueColors(dxfString);
   let layerIndex = 0;
   if (parsed?.tables?.layer?.layers) {
     for (const [layerName, layerData] of Object.entries<any>(parsed.tables.layer.layers)) {
       const parsedColor = layerData.color !== undefined ? getAciColor(layerData.color, '') : '';
-      const color = layerTrueColors[layerName] || (
+      const color = layerMeta.trueColors[layerName] || (
         parsedColor && parsedColor !== '#94A3B8' && parsedColor !== '#F8FAFC' && parsedColor !== '#64748B'
           ? parsedColor
           : suggestLayerColor(layerName, layerIndex++)
       );
 
+      const isExplicitlyHidden = layerMeta.visibility[layerName] === false;
+      const isVisible = !isExplicitlyHidden && layerData.visible !== false && !layerData.frozen && (layerData.flags ? (layerData.flags & 3) === 0 : true);
+
       layers[layerName] = {
         name: layerName,
         color,
-        visible: layerData.visible !== false && !layerData.frozen && (layerData.flags ? (layerData.flags & 3) === 0 : true),
-        locked: false,
+        visible: isVisible,
+        locked: Boolean(layerData.flags && (layerData.flags & 4) !== 0),
         entityCount: 0,
+        lineTypeName: layerMeta.linetypes[layerName] || layerData.lineTypeName,
+        lineWeight: layerMeta.lineweights[layerName] ?? layerData.lineWeight,
       };
     }
   }
@@ -413,7 +923,21 @@ export function parseDxfString(
   }
 
   const entities: CadEntity[] = [];
-  const rawEntities = [...(parsed?.entities || []), ...extractLeaderEntities(dxfString), ...extractHatchBoundaries(dxfString)];
+  const extractedHatches = extractHatchBoundaries(tokenizedGroups);
+  const extractedHatchesByHandle = new Map(extractedHatches.map((hatch) => [String(hatch.handle), hatch]));
+  const parsedEntities = (parsed?.entities || []).flatMap((entity: any) => {
+    if (entity.type !== 'HATCH') return [entity];
+    const extracted = entity.handle ? extractedHatchesByHandle.get(String(entity.handle)) : undefined;
+    return extracted ? [extracted] : [];
+  });
+  const parsedHatchHandles = new Set((parsed?.entities || [])
+    .filter((entity: any) => entity.type === 'HATCH' && entity.handle)
+    .map((entity: any) => String(entity.handle)));
+  const rawEntities = [
+    ...parsedEntities,
+    ...extractLeaderEntities(tokenizedGroups),
+    ...extractedHatches.filter((hatch) => !parsedHatchHandles.has(String(hatch.handle))),
+  ];
   const blocksMap = parsed?.blocks || parsed?.tables?.block?.blocks || {};
 
   let globalMinX = Infinity;
@@ -659,8 +1183,22 @@ export function parseDxfString(
       case 'ARC': {
         if (ent.center && ent.radius !== undefined) {
           if (blockTransforms.length) {
-            const startAngle = Number(ent.startAngle) || 0;
+            const isMirrored = blockTransforms.reduce(
+              (acc, t) => acc * (t.scale.x * t.scale.y < 0 ? -1 : 1),
+              1
+            ) < 0;
+
+            let startAngle = Number(ent.startAngle) || 0;
             let endAngle = Number(ent.endAngle) || 0;
+            if (startAngle > 2 * Math.PI || endAngle > 2 * Math.PI) {
+              startAngle = (startAngle * Math.PI) / 180;
+              endAngle = (endAngle * Math.PI) / 180;
+            }
+            if (isMirrored) {
+              const temp = Math.PI - startAngle;
+              startAngle = Math.PI - endAngle;
+              endAngle = temp;
+            }
             while (endAngle <= startAngle) endAngle += Math.PI * 2;
             const count = Math.max(12, Math.ceil(64 * (endAngle - startAngle) / (Math.PI * 2)));
             const vertices = Array.from({ length: count + 1 }, (_, index) => {
@@ -716,15 +1254,21 @@ export function parseDxfString(
         break;
       }
 
+      case '3DFACE':
       case 'SOLID':
       case 'TRACE': {
-        // Solids (e.g. column fill, hatching) usually have 4 vertices (10, 11, 12, 13)
-        const pts: CadPoint[] = [];
-        if (ent.points && Array.isArray(ent.points)) {
-          ent.points.forEach((p: any) => {
-            const pt = transformBlockPoint({ x: p.x, y: p.y, z: p.z || 0 }, blockTransforms);
-            pts.push(pt);
-          });
+        const rawPts: CadPoint[] = ent.vertices || ent.points || [
+          { x: ent.x1 ?? ent.x ?? 0, y: ent.y1 ?? ent.y ?? 0, z: ent.z1 ?? ent.z ?? 0 },
+          { x: ent.x2 ?? 0, y: ent.y2 ?? 0, z: ent.z2 ?? 0 },
+          { x: ent.x3 ?? 0, y: ent.y3 ?? 0, z: ent.z3 ?? 0 },
+          { x: ent.x4 ?? ent.x3 ?? 0, y: ent.y4 ?? ent.y3 ?? 0, z: ent.z4 ?? ent.z3 ?? 0 },
+        ];
+        const pts: CadPoint[] = rawPts
+          .filter((p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+          .map((p: any) => transformBlockPoint({ x: p.x, y: p.y, z: p.z || 0 }, blockTransforms));
+
+        if (pts.length === 4 && Math.abs(pts[2].x - pts[3].x) < 1e-4 && Math.abs(pts[2].y - pts[3].y) < 1e-4) {
+          pts.pop();
         }
         if (pts.length >= 3) {
           updateGlobalBounds(pts);
@@ -734,6 +1278,7 @@ export function parseDxfString(
           entityObj = {
             id,
             type: 'SOLID',
+            sourceType: ent.type,
             layer: layerName,
             color: entColor,
             vertices: pts,
@@ -752,8 +1297,49 @@ export function parseDxfString(
       }
 
       case 'HATCH': {
-        // Boundary loops of hatch
-        if (ent.boundaryLoops && Array.isArray(ent.boundaryLoops)) {
+        if (Array.isArray(ent.hatchLoops) && ent.hatchLoops.length) {
+          const hatchLoops = ent.hatchLoops.map((loop: any[]) => {
+            const vertices: CadPoint[] = [];
+            for (let pointIndex = 0; pointIndex < loop.length; pointIndex++) {
+              const current = loop[pointIndex];
+              const next = loop[(pointIndex + 1) % loop.length];
+              if (current.bulge && Math.abs(current.bulge) > 1e-4) {
+                vertices.push(...interpolateBulge(current, next, current.bulge, 12).slice(0, -1).map((point) => transformBlockPoint(point, blockTransforms)));
+              } else {
+                vertices.push(transformBlockPoint(current, blockTransforms));
+              }
+            }
+            return vertices;
+          }).filter((loop: CadPoint[]) => loop.length >= 3);
+          const vertices = hatchLoops[0] || [];
+          const allPoints = hatchLoops.flat();
+          if (vertices.length >= 3) {
+            const perimeter = polylineLength(vertices, true);
+            updateGlobalBounds(allPoints);
+            entityObj = {
+              id,
+              type: 'HATCH',
+              sourceType: 'HATCH',
+              layer: layerName,
+              color: entColor,
+              vertices,
+              hatchLoops,
+              hatchSolid: Boolean(ent.hatchSolid),
+              hatchPatternLines: ent.hatchPatternLines || [],
+              hatchScale: Number(ent.hatchScale) || 1,
+              hatchAngle: Number(ent.hatchAngle) || 0,
+              isClosed: true,
+              length: perimeter,
+              perimeter,
+              area: polygonArea(vertices),
+              boundingBox: calculateBoundingBox(allPoints),
+              lineTypeName: entLinetype,
+              lineWeight: entLineweight,
+              handle: entHandle,
+              raw: ent,
+            };
+          }
+        } else if (ent.boundaryLoops && Array.isArray(ent.boundaryLoops)) {
           for (const loop of ent.boundaryLoops) {
             if (loop.entities && Array.isArray(loop.entities)) {
               loop.entities.forEach((subEnt: any) => {
@@ -825,6 +1411,42 @@ export function parseDxfString(
             raw: ent,
           };
         }
+
+        // Extract and display attached block attributes (ATTRIB)
+        const rawAttribs = ent.attributes || ent.attribs;
+        if (Array.isArray(rawAttribs) && rawAttribs.length > 0) {
+          rawAttribs.forEach((attr: any, aIdx: number) => {
+            const rawVal = attr.text || attr.value || '';
+            const cleaned = cleanDxfText(rawVal);
+            if (!cleaned) return;
+            if (attr.invisible || (attr.flags && (attr.flags & 1) !== 0)) return;
+
+            const attrPos = transformBlockPoint(
+              attr.position || attr.startPoint || basePosition,
+              blockTransforms
+            );
+            const attrH = Number(attr.textHeight || attr.height) || 0.8;
+            const attrRot = (Number(attr.rotation) || 0) + rotation;
+
+            processSingleEntity(
+              {
+                type: 'TEXT',
+                sourceType: 'ATTRIB',
+                handle: attr.handle || `${entHandle}_attr_${aIdx}`,
+                layer: attr.layer || layerName,
+                text: cleaned,
+                position: attrPos,
+                height: attrH,
+                rotation: attrRot,
+                color: entColor,
+              },
+              layerName,
+              entColor,
+              blockTransforms,
+              `${id}[attr_${aIdx}]`
+            );
+          });
+        }
         break;
       }
 
@@ -891,11 +1513,10 @@ export function parseDxfString(
           break;
         }
 
-        // Fallback: draw dimension line from definition points (NEVER using 0,0 fallback)
-        const rawStart = ent.linearOrAngularPoint1 || ent.definitionPoint || ent.start;
-        const rawEnd = ent.linearOrAngularPoint2 || ent.end;
+        // Draw dimension line from definition points (13/23 and 14/24 or definitionPoint)
+        const rawStart = ent.linearOrAngularPoint1 || ent.definitionPoint2 || ent.definitionPoint || ent.start;
+        const rawEnd = ent.linearOrAngularPoint2 || ent.definitionPoint3 || ent.end;
         if (!rawStart || !rawEnd || (rawStart.x === 0 && rawStart.y === 0 && rawEnd.x === 0 && rawEnd.y === 0)) {
-          // If no valid definition points, skip to avoid bogus lines to (0,0)
           break;
         }
 
@@ -903,6 +1524,25 @@ export function parseDxfString(
         const p2 = transformBlockPoint({ x: rawEnd.x, y: rawEnd.y, z: rawEnd.z || 0 }, blockTransforms);
         const len = distanceBetween(p1, p2);
         updateGlobalBounds([p1, p2]);
+
+        const rawDimText = (ent.text || '').trim();
+        const actualVal = Number.isFinite(ent.actualMeasurement) && ent.actualMeasurement > 0
+          ? ent.actualMeasurement
+          : len;
+
+        const formattedValStr = Math.abs(actualVal - Math.round(actualVal)) < 0.001
+          ? String(Math.round(actualVal))
+          : actualVal.toFixed(2);
+
+        let resolvedDimText = '';
+        if (!rawDimText || rawDimText === '<>' || rawDimText === ' ') {
+          resolvedDimText = formattedValStr;
+        } else if (rawDimText.includes('<>')) {
+          resolvedDimText = cleanDxfText(rawDimText.replace(/<>/g, formattedValStr));
+        } else {
+          resolvedDimText = cleanDxfText(rawDimText);
+        }
+
         entityObj = {
           id,
           type: 'DIMENSION',
@@ -911,7 +1551,7 @@ export function parseDxfString(
           startPoint: p1,
           endPoint: p2,
           vertices: [p1, p2],
-          text: cleanDxfText(ent.text || (Number.isFinite(ent.actualMeasurement) ? String(ent.actualMeasurement) : `${len.toFixed(2)}`)),
+          text: resolvedDimText,
           length: len,
           area: 0,
           perimeter: len,
@@ -921,6 +1561,47 @@ export function parseDxfString(
           handle: entHandle,
           raw: ent,
         };
+        break;
+      }
+
+      case 'RAY':
+      case 'XLINE': {
+        const basePt = ent.basePoint || ent.position || { x: ent.x || 0, y: ent.y || 0, z: 0 };
+        const dirVec = ent.directionVector || ent.unitVector || { x: ent.dx ?? 1, y: ent.dy ?? 0, z: 0 };
+        const dirLen = Math.hypot(dirVec.x, dirVec.y);
+        if (dirLen > 1e-6) {
+          const ux = dirVec.x / dirLen;
+          const uy = dirVec.y / dirLen;
+          const span = 500;
+          const p1 = transformBlockPoint(
+            ent.type === 'RAY' ? basePt : { x: basePt.x - ux * span, y: basePt.y - uy * span, z: basePt.z || 0 },
+            blockTransforms
+          );
+          const p2 = transformBlockPoint(
+            { x: basePt.x + ux * span, y: basePt.y + uy * span, z: basePt.z || 0 },
+            blockTransforms
+          );
+          const len = distanceBetween(p1, p2);
+          updateGlobalBounds([p1, p2]);
+          entityObj = {
+            id,
+            type: 'LINE',
+            sourceType: ent.type,
+            layer: layerName,
+            color: entColor,
+            startPoint: p1,
+            endPoint: p2,
+            vertices: [p1, p2],
+            length: len,
+            area: 0,
+            perimeter: len,
+            boundingBox: calculateBoundingBox([p1, p2]),
+            lineTypeName: entLinetype || 'CENTER',
+            lineWeight: entLineweight,
+            handle: entHandle,
+            raw: ent,
+          };
+        }
         break;
       }
 
@@ -975,7 +1656,7 @@ export function parseDxfString(
 
   const modelBounds = computeModelBounds(entities, globalBounds);
 
-  // Auto-detect units: from DXF header $INSUNITS or coordinate magnitude
+  // Auto-detect units: from DXF header $INSUNITS, $MEASUREMENT or coordinate magnitude
   let detectedUnits: DrawingUnit = units;
   if (parsed?.header?.$INSUNITS !== undefined) {
     const code = Number(parsed.header.$INSUNITS);
@@ -984,6 +1665,8 @@ export function parseDxfString(
     else if (code === 6) detectedUnits = 'm';
     else if (code === 1) detectedUnits = 'in';
     else if (code === 2) detectedUnits = 'ft';
+  } else if (parsed?.header?.$MEASUREMENT !== undefined && Number(parsed.header.$MEASUREMENT) === 0 && (units === 'm' || units === 'mm')) {
+    detectedUnits = 'in';
   } else if (units === 'm') {
     // If user passed default 'm', but building dimensions are in the hundreds or thousands (e.g. > 500),
     // it is civil/architectural mm drafting (e.g. 60,000 mm is a 60m building, not 60km)
@@ -1156,4 +1839,3 @@ export function getEffectiveModelBounds(drawing: CadDrawingData): CadBounds {
   }
   return computeModelBounds(drawing.entities, drawing.bounds);
 }
-

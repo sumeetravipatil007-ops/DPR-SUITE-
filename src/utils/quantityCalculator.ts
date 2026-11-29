@@ -133,15 +133,25 @@ export function calculateElementQuantity(input: CalculationInput): CalculationRe
       let desc = '';
 
       if (element.category === 'Column') {
-        const colLength = length > 0 ? length : 0.45;
-        const colWidth = width > 0 ? width : 0.45;
-        vol = Number((colLength * colWidth * height).toFixed(3));
-        formula = 'Column Width × Column Depth × Clear Height';
-        desc = `${colLength.toFixed(2)}m × ${colWidth.toFixed(2)}m × ${height.toFixed(2)}m`;
+        if (area > 0) {
+          vol = Number((area * height).toFixed(3));
+          formula = 'Column Footprint Area × Clear Height';
+          desc = `${area.toFixed(2)}m² × ${height.toFixed(2)}m`;
+        } else {
+          const colLength = length > 0 ? length : 0.45;
+          const colWidth = width > 0 ? width : 0.45;
+          vol = Number((colLength * colWidth * height).toFixed(3));
+          formula = 'Column Width × Column Depth × Clear Height';
+          desc = `${colLength.toFixed(2)}m × ${colWidth.toFixed(2)}m × ${height.toFixed(2)}m`;
+        }
       } else if (element.category === 'Beam') {
         vol = Number((length * width * height).toFixed(3)); // height here represents beam depth
         formula = 'Beam Length × Beam Width × Beam Depth';
         desc = `${length.toFixed(2)}m span × ${width.toFixed(2)}m width × ${height.toFixed(2)}m depth`;
+      } else if (area > 0) {
+        vol = Number((area * height).toFixed(3));
+        formula = 'Measured Plan Area × Concrete Depth';
+        desc = `${area.toFixed(2)}m² × ${height.toFixed(2)}m depth`;
       } else {
         vol = Number((length * width * height).toFixed(3));
         desc = `${length.toFixed(2)}m × ${width.toFixed(2)}m × ${height.toFixed(2)}m`;
@@ -221,6 +231,12 @@ export function calculateElementQuantity(input: CalculationInput): CalculationRe
         desc = `2 × (${length.toFixed(2)}m × ${height.toFixed(2)}m) − 2 × (${deductions.toFixed(2)}m²)`;
         breakdown['Total 2-Face Area'] = `${twoFaces.toFixed(2)} m²`;
         breakdown['Opening Deductions (2 sides)'] = `${(2 * deductions).toFixed(2)} m²`;
+      } else if (perimeter > 0) {
+        shutteringArea = Number((perimeter * height).toFixed(3));
+        formula = 'Element Perimeter × Concrete Depth';
+        desc = `${perimeter.toFixed(2)}m perimeter × ${height.toFixed(2)}m depth`;
+        breakdown['Element Perimeter'] = `${perimeter.toFixed(2)} m`;
+        breakdown['Concrete Depth'] = `${height.toFixed(2)} m`;
       } else {
         shutteringArea = Number((length * height).toFixed(3));
         formula = 'Length × Height';

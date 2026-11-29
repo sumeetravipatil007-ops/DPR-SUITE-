@@ -1,4 +1,4 @@
-import { CadBounds, CadEntity, CadPoint, SpatialIndex } from '../types/cad';
+import { CadBounds, CadDrawingData, CadEntity, CadPoint, SpatialIndex } from '../types/cad';
 
 export function distanceBetween(p1: CadPoint, p2: CadPoint): number {
   const dx = p2.x - p1.x;
@@ -375,6 +375,15 @@ export function buildSpatialIndex(
   }
 
   return { cellSize, cells, bounds };
+}
+
+export function ensureDrawingSpatialIndex(drawing: CadDrawingData): CadDrawingData {
+  const cells = drawing.spatialIndex?.cells;
+  if (cells instanceof Map && cells.size > 0) return drawing;
+  return {
+    ...drawing,
+    spatialIndex: buildSpatialIndex(drawing.entities, drawing.bounds),
+  };
 }
 
 /**
