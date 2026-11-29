@@ -29,3 +29,9 @@ npm run dev
 ```
 
 The server converts each uploaded DWG to ACAD2018 DXF in a temporary directory, returns the DXF text, and the browser passes it through the same CAD parser used for DXF uploads. ODA File Converter is a separate install and is not bundled with this project.
+
+## Deploy to Render
+
+The `render.yaml` Blueprint deploys the frontend and Express API together as one Node web service. In Render, create a new **Blueprint** from this GitHub repository and select the `main` branch. Render will build the Vite app, start the Express server, and provide a public `onrender.com` URL when deployment is ready.
+
+The free service uses an ephemeral filesystem. User registrations and project changes written by the server can be lost when the service restarts or redeploys. Use a persistent disk or move application data to a managed database before relying on this deployment for durable or production data. DWG conversion also requires ODA File Converter, which is not included in the hosted service.
