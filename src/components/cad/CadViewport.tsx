@@ -2936,6 +2936,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
   // Mouse Down
   const handleMouseDown = (e: React.MouseEvent) => {
+    if (Date.now() < suppressMouseUntilRef.current) return;
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const mouseX = e.clientX - rect.left;
@@ -3455,6 +3456,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     startTime: 0,
     hasMoved: false,
   });
+  const suppressMouseUntilRef = useRef(0);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     if (!canvasRef.current) return;
@@ -3548,6 +3550,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     if (state.mode === 'pan' && !state.hasMoved && Date.now() - state.startTime < 350) {
       if (canvasRef.current) {
         const rect = canvasRef.current.getBoundingClientRect();
+        suppressMouseUntilRef.current = Date.now() + 800;
         handleMouseDown({
           button: 0,
           clientX: state.startX + rect.left,
