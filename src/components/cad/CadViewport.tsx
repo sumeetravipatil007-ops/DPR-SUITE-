@@ -2936,7 +2936,9 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
   // Mouse Down
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (Date.now() < suppressMouseUntilRef.current) return;
+    if (Date.now() < suppressMouseUntilRef.current && e.nativeEvent) return;
+    const isTouchPick = isTouchPickRef.current && !e.nativeEvent;
+    if (isTouchPick) isTouchPickRef.current = false;
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const mouseX = e.clientX - rect.left;
@@ -3157,7 +3159,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         const excludedWallEntityIds = activeActivityLayer === 'Brickwork'
           ? new Set<string>()
           : new Set(blockedWallEntityIdsByActivity[activeActivityLayer] || []);
-        const snapTolerance = 20 / scale;
+        const snapTolerance = (isTouchPick ? 36 : 20) / scale;
         const wallPick = drawing
           ? projectPointToWallLine(drawing, pointerWorld, snapTolerance, preferredWallEntityId, excludedWallEntityIds)
           : null;
@@ -3172,7 +3174,9 @@ export const CadViewport: React.FC<CadViewportProps> = ({
           }
           setLastMeasurement(takeoffPoints.length === 1
             ? isContinuousPath ? 'Select the next point on a visible wall line, or press Enter to finish.' : 'Select the next point on the wall line to complete takeoff.'
-            : 'Select a point directly on a visible wall line.');
+            : isTouchPick
+              ? 'Tap closer to a visible wall line or its column junction to set the starting point.'
+              : 'Select a point directly on a visible wall line.');
           return;
         }
         const wallPoint = wallPick.point;
@@ -3457,6 +3461,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
     hasMoved: false,
   });
   const suppressMouseUntilRef = useRef(0);
+  const isTouchPickRef = useRef(false);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     if (!canvasRef.current) return;
@@ -3515,7 +3520,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
       const dx = touchX - state.startX;
       const dy = touchY - state.startY;
 
-      if (Math.hypot(dx, dy) > 6) {
+      if (Math.hypot(dx, dy) > 14) {
         state.hasMoved = true;
       }
 
@@ -3547,14 +3552,16 @@ export const CadViewport: React.FC<CadViewportProps> = ({
 
   const handleTouchEnd = (e: React.TouchEvent) => {
     const state = touchStateRef.current;
-    if (state.mode === 'pan' && !state.hasMoved && Date.now() - state.startTime < 350) {
+    if (state.mode === 'pan' && !state.hasMoved) {
       if (canvasRef.current) {
         const rect = canvasRef.current.getBoundingClientRect();
+        const touch = e.changedTouches[0];
         suppressMouseUntilRef.current = Date.now() + 800;
+        isTouchPickRef.current = true;
         handleMouseDown({
           button: 0,
-          clientX: state.startX + rect.left,
-          clientY: state.startY + rect.top,
+          clientX: touch?.clientX ?? state.startX + rect.left,
+          clientY: touch?.clientY ?? state.startY + rect.top,
           shiftKey: false,
         } as unknown as React.MouseEvent);
       }
