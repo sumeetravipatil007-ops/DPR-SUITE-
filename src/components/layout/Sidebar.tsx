@@ -79,7 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const isOtherView = otherItems.some((item) => item.id === activeView);
 
   return (
-    <aside className="w-64 max-w-[85vw] bg-neutral-950 border-r border-neutral-800 flex flex-col shrink-0 h-full text-xs">
+    <aside className="mobile-sidebar w-64 max-w-[85vw] bg-neutral-950 border-r border-neutral-800 flex flex-col shrink-0 h-full text-xs">
       {/* Active Project Card */}
       <div className="p-3.5 border-b border-neutral-800 bg-neutral-900/60 flex items-start justify-between">
         <div className="min-w-0 flex-1">
@@ -98,7 +98,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {onCloseMobile && (
           <button
             onClick={onCloseMobile}
-            className="md:hidden p-1.5 -mr-1 text-neutral-400 hover:text-white rounded-lg hover:bg-neutral-800 transition-colors"
+            className="lg:hidden p-1.5 -mr-1 text-neutral-400 hover:text-white rounded-lg hover:bg-neutral-800 transition-colors"
             title="Close navigation"
           >
             <X className="w-4 h-4" />

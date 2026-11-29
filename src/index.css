@@ -28,3 +28,44 @@
     font-family: 'JetBrains Mono', monospace;
   }
 }
+
+@media (max-width: 1023px) {
+  .app-shell {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .mobile-bottom-nav {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+
+  .mobile-sidebar button {
+    min-height: 2.75rem;
+  }
+
+  button, a, select {
+    touch-action: manipulation;
+  }
+
+  input, select, textarea {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .px-6 {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+
+  .p-6 {
+    padding: 1rem;
+  }
+
+  .gap-6 {
+    gap: 1rem;
+  }
+
+  table {
+    min-width: max-content;
+  }
+}

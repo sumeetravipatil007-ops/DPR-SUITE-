@@ -56,7 +56,7 @@ import { getStoredAuth, clearStoredAuth, verifyCurrentSession } from './utils/au
 import { LoginModal } from './components/auth/LoginModal';
 import { UserProfileWidget } from './components/auth/UserProfileWidget';
 
-import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2, LayoutDashboard, FileSpreadsheet } from 'lucide-react';
 
 const getTodayDateKey = () => {
   const today = new Date();
@@ -1283,15 +1283,16 @@ export default function App() {
   };
 
   return (
-    <div className="flex flex-col h-[100dvh] w-full min-w-0 max-w-full overflow-hidden bg-neutral-950 font-sans text-neutral-100 antialiased">
+    <div className="app-shell flex flex-col h-[100dvh] w-full min-w-0 max-w-full overflow-hidden bg-neutral-950 font-sans text-neutral-100 antialiased">
       <div className="flex items-center justify-between border-b border-neutral-800 bg-neutral-950/80 px-3 sm:px-4 py-2 shrink-0 z-30">
         <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
           <button
             type="button"
             onClick={() => setIsMobileMenuOpen((prev) => !prev)}
-            className="md:hidden p-1.5 -ml-1 text-neutral-300 hover:text-white rounded-lg hover:bg-neutral-800 transition-colors cursor-pointer"
+            className="lg:hidden flex h-10 w-10 -ml-1 items-center justify-center text-neutral-300 hover:text-white rounded-lg hover:bg-neutral-800 transition-colors cursor-pointer"
             title="Toggle Navigation Menu"
             aria-label="Toggle navigation menu"
+            aria-expanded={isMobileMenuOpen}
           >
             <Menu className="w-5 h-5 text-cyan-400" />
           </button>
@@ -1301,7 +1302,7 @@ export default function App() {
           <span className="text-neutral-600 hidden md:inline">·</span>
 
           {/* Desktop Live Sync Badge */}
-          <div className="relative group hidden md:block">
+          <div className="relative group hidden lg:block">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[10px] font-mono cursor-pointer transition-colors ${
                 isLiveSyncConnected
@@ -1339,7 +1340,7 @@ export default function App() {
           </div>
 
           {/* Mobile Live Sync Pill */}
-          <div className="relative group md:hidden shrink-0">
+          <div className="relative group lg:hidden shrink-0">
             <span
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[9px] font-mono ${
                 isLiveSyncConnected
@@ -1390,16 +1391,16 @@ export default function App() {
         {/* Mobile Sidebar Backdrop Overlay */}
         {isMobileMenuOpen && (
           <div
-            className="fixed inset-0 z-40 bg-black/75 backdrop-blur-xs md:hidden animate-fadeIn"
+            className="fixed inset-0 z-40 bg-black/75 backdrop-blur-xs lg:hidden animate-fadeIn"
             onClick={() => setIsMobileMenuOpen(false)}
           />
         )}
 
         {/* Sidebar Drawer on Mobile / Docked on Desktop */}
         <div
-          className={`fixed md:relative inset-y-0 left-0 z-50 md:z-20 transition-transform duration-200 ease-out shadow-2xl md:shadow-none ${
-            isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
-          } ${activeView === 'cad' ? (isNavigationPanelVisible ? 'md:translate-x-0' : 'md:-translate-x-full md:absolute md:z-40') : ''}`}
+          className={`fixed lg:relative inset-y-0 left-0 z-50 lg:z-20 transition-transform duration-200 ease-out shadow-2xl lg:shadow-none ${
+            isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+          } ${activeView === 'cad' ? (isNavigationPanelVisible ? 'lg:translate-x-0' : 'lg:-translate-x-full lg:absolute lg:z-40') : ''}`}
         >
           <Sidebar
             activeView={activeView}
@@ -1890,6 +1891,51 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <nav className="mobile-bottom-nav lg:hidden grid grid-cols-4 shrink-0 border-t border-neutral-800 bg-neutral-950/95 backdrop-blur-md" aria-label="Main navigation">
+        <button
+          type="button"
+          onClick={() => setActiveView('dashboard')}
+          aria-current={activeView === 'dashboard' ? 'page' : undefined}
+          className={`flex min-h-14 flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+            activeView === 'dashboard' ? 'text-cyan-300' : 'text-neutral-400'
+          }`}
+        >
+          <LayoutDashboard className="h-5 w-5" />
+          <span>Home</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleNavigateToWorkArea(activeWorkArea, 'cad')}
+          aria-current={activeView === 'cad' ? 'page' : undefined}
+          className={`flex min-h-14 flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+            activeView === 'cad' ? 'text-cyan-300' : 'text-neutral-400'
+          }`}
+        >
+          <Compass className="h-5 w-5" />
+          <span>CAD</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleNavigateToWorkArea(activeWorkArea, 'dpr')}
+          aria-current={activeView === 'dpr' ? 'page' : undefined}
+          className={`flex min-h-14 flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+            activeView === 'dpr' ? 'text-amber-300' : 'text-neutral-400'
+          }`}
+        >
+          <FileSpreadsheet className="h-5 w-5" />
+          <span>DPR</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setIsMobileMenuOpen(true)}
+          aria-expanded={isMobileMenuOpen}
+          className="flex min-h-14 flex-col items-center justify-center gap-1 text-[10px] font-medium text-neutral-400 transition-colors"
+        >
+          <Menu className="h-5 w-5" />
+          <span>More</span>
+        </button>
+      </nav>
 
       {/* Element Classification Modal */}
       <ElementClassificationModal

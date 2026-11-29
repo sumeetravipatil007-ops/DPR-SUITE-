@@ -4241,7 +4241,7 @@ export const CadViewport: React.FC<CadViewportProps> = ({
         <canvas ref={canvasRef} className="absolute inset-0 block w-full h-full touch-none" />
 
         {/* Mobile Floating Quick-Action Buttons */}
-        <div className="absolute right-3.5 bottom-12 md:hidden z-30 flex flex-col items-center gap-2">
+        <div className="absolute right-3.5 bottom-12 lg:hidden z-30 flex flex-col items-center gap-2">
           <button
             type="button"
             onClick={() => setScale((s) => Math.min(s * 1.35, 50000))}
