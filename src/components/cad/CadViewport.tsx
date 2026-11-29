@@ -415,7 +415,11 @@ const projectPointToWallLine = (
     });
   });
 
-  const selected = preferredMatch || closest;
+  const preferredTieTolerance = tolerance * 0.05;
+  const selected = preferredMatch && closest &&
+    preferredMatch.distance <= closest.distance + preferredTieTolerance
+    ? preferredMatch
+    : closest;
   return selected ? { point: selected.point, entityId: selected.entityId } : null;
 };
 
