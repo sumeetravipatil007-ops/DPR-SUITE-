@@ -62,6 +62,22 @@ function broadcastOnlineEngineers() {
   });
 }
 
+function broadcastProjectUpdated(
+  projects: any[],
+  updater: { name: string; role: string },
+  excludeClientId?: string
+): void {
+  broadcastSyncEvent(
+    'PROJECT_UPDATED',
+    {
+      projectIds: projects.map((project) => project.id),
+      updater,
+      timestamp: new Date().toISOString(),
+    },
+    excludeClientId
+  );
+}
+
 // Password hashing & token utilities
 function hashPassword(password: string, salt: string): string {
   return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
@@ -522,14 +538,9 @@ async function startServer() {
     }
     try {
       await writeProjectsToStore(projects);
-      // Real-time broadcast to all other connected engineers!
-      broadcastSyncEvent(
-        'PROJECT_UPDATED',
-        {
-          projects,
-          updater: updater || { name: 'A team engineer', role: 'Engineer' },
-          timestamp: new Date().toISOString(),
-        },
+      broadcastProjectUpdated(
+        projects,
+        updater || { name: 'A team engineer', role: 'Engineer' },
         clientId
       );
     } catch (err) {
@@ -578,10 +589,9 @@ async function startServer() {
     projects[projectIndex].updatedAt = new Date().toISOString();
     try {
       await writeProjectsToStore(projects);
-      broadcastSyncEvent('PROJECT_UPDATED', {
-        projects,
-        updater: { name: newRecord.engineerName || 'Site Engineer', role: 'DPR Execution' },
-        timestamp: new Date().toISOString(),
+      broadcastProjectUpdated(projects, {
+        name: newRecord.engineerName || 'Site Engineer',
+        role: 'DPR Execution',
       });
     } catch (err) {
       console.error('Error saving DPR record to persistent storage:', err);

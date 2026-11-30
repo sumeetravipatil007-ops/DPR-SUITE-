@@ -309,6 +309,7 @@ export default function App() {
         ? `?userName=${encodeURIComponent(currentUser.name)}&userRole=${encodeURIComponent(currentUser.role)}`
         : '';
       eventSource = new EventSource(`/api/sync/events${userParams}`);
+      let latestProjectRefresh = 0;
 
       eventSource.addEventListener('CONNECTED', (e) => {
         try {
@@ -331,8 +332,8 @@ export default function App() {
       eventSource.addEventListener('PROJECT_UPDATED', (e) => {
         try {
           const data = JSON.parse(e.data);
-          if (Array.isArray(data.projects) && data.projects.length > 0) {
-            const normalized = normalizeProjectDrawings(data.projects);
+          const applyProjects = (nextProjects: Project[]) => {
+            const normalized = normalizeProjectDrawings(nextProjects);
             saveProjects(normalized);
             setProjects(normalized);
             const updaterName = data.updater?.name || 'A site engineer';
@@ -341,6 +342,22 @@ export default function App() {
               timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             });
             setTimeout(() => setLiveSyncNotification(null), 5000);
+          };
+
+          if (Array.isArray(data.projects) && data.projects.length > 0) {
+            applyProjects(data.projects);
+          } else if (Array.isArray(data.projectIds) && data.projectIds.length > 0) {
+            const refreshId = ++latestProjectRefresh;
+            fetchProjectsFromServer().then((serverProjects) => {
+              if (refreshId !== latestProjectRefresh) return;
+              if (!serverProjects || serverProjects.length === 0) {
+                console.error('Live project update received, but refreshed project data was empty.');
+                return;
+              }
+              applyProjects(serverProjects);
+            });
+          } else {
+            console.error('Received a project update event without project data or project IDs.');
           }
         } catch (err) {
           console.error('Error handling live sync event:', err);
