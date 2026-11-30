@@ -26,12 +26,16 @@ export async function syncProjectsToServer(
 
   try {
     const serializedProjects = serializeProjects(projects);
-    const updaterBlock = updater ? `,"updater":${JSON.stringify(updater)}` : '';
-    const clientBlock = clientId ? `,"clientId":${JSON.stringify(clientId)}` : '';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Project-Ids': JSON.stringify(projects.map((project) => project.id)),
+    };
+    if (updater) headers['X-Project-Updater'] = encodeURIComponent(JSON.stringify(updater));
+    if (clientId) headers['X-Client-Id'] = clientId;
     const res = await fetch('/api/projects', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: `{"projects":${serializedProjects}${updaterBlock}${clientBlock}}`,
+      headers,
+      body: serializedProjects,
     });
     const result = await res.json() as { success?: boolean; error?: string };
     if (!res.ok || result.success !== true) {

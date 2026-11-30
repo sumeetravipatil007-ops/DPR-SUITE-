@@ -10,7 +10,9 @@ import DxfParser from 'dxf-parser';
 import {
   initializeDataStore,
   isDatabaseStorageEnabled,
+  readStoredJsonText,
   readStoredValue,
+  writeStoredJsonText,
   writeStoredValue,
 } from './serverDataStore';
 
@@ -67,10 +69,18 @@ function broadcastProjectUpdated(
   updater: { name: string; role: string },
   excludeClientId?: string
 ): void {
+  broadcastProjectUpdatedIds(projects.map((project) => project.id), updater, excludeClientId);
+}
+
+function broadcastProjectUpdatedIds(
+  projectIds: string[],
+  updater: { name: string; role: string },
+  excludeClientId?: string
+): void {
   broadcastSyncEvent(
     'PROJECT_UPDATED',
     {
-      projectIds: projects.map((project) => project.id),
+      projectIds,
       updater,
       timestamp: new Date().toISOString(),
     },
@@ -305,19 +315,29 @@ async function startServer() {
   const projectPayloadLimit = '250mb';
 
   // Middleware
-  app.use(express.json({ limit: projectPayloadLimit }));
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path === '/api/projects') return next();
+    return express.json({ limit: projectPayloadLimit })(req, res, next);
+  });
   app.use(express.urlencoded({ extended: true, limit: projectPayloadLimit }));
 
   // --- REST API ROUTES (/api/*) ---
 
   // Health check
   app.get('/api/health', (req: Request, res: Response) => {
+    const memory = process.memoryUsage();
     res.json({
       status: 'healthy',
       service: 'DPR Construction CAD Suite API',
       storage: isDatabaseStorageEnabled() ? 'postgresql' : 'local-json',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
+      memory: {
+        rssBytes: memory.rss,
+        heapUsedBytes: memory.heapUsed,
+        heapTotalBytes: memory.heapTotal,
+        externalBytes: memory.external,
+      },
     });
   });
 
@@ -522,6 +542,16 @@ async function startServer() {
   // GET /api/projects - list all projects
   app.get('/api/projects', async (req: Request, res: Response) => {
     try {
+      if (isDatabaseStorageEnabled()) {
+        const storedProjects = await readStoredJsonText('projects');
+        if (storedProjects) {
+          res.type('application/json');
+          res.write(`{"success":true,"count":${storedProjects.count ?? 0},"data":`);
+          res.write(storedProjects.json);
+          res.end('}');
+          return;
+        }
+      }
       const projects = await readProjectsFromStore();
       res.json({ success: true, count: projects.length, data: projects });
     } catch (err) {
@@ -531,23 +561,55 @@ async function startServer() {
   });
 
   // POST /api/projects - save or sync all projects (with live broadcast)
-  app.post('/api/projects', async (req: Request, res: Response) => {
-    const { projects, updater, clientId } = req.body;
-    if (!Array.isArray(projects)) {
-      return res.status(400).json({ success: false, error: 'projects array required' });
-    }
+  app.post('/api/projects', express.raw({ type: 'application/json', limit: projectPayloadLimit }), async (req: Request, res: Response) => {
+    const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+    let projects: any[] | null = null;
+    let updater: { name: string; role: string } = { name: 'A team engineer', role: 'Engineer' };
+    let clientId = req.get('x-client-id') || undefined;
+    let projectIds: string[] = [];
+
     try {
-      await writeProjectsToStore(projects);
-      broadcastProjectUpdated(
-        projects,
-        updater || { name: 'A team engineer', role: 'Engineer' },
-        clientId
-      );
+      if (rawBody.trimStart().startsWith('[')) {
+        const idsHeader = req.get('x-project-ids');
+        const updaterHeader = req.get('x-project-updater');
+        projectIds = idsHeader ? JSON.parse(idsHeader) : [];
+        if (!Array.isArray(projectIds) || projectIds.some((id) => typeof id !== 'string')) {
+          return res.status(400).json({ success: false, error: 'Valid project IDs are required.' });
+        }
+        if (updaterHeader) updater = JSON.parse(decodeURIComponent(updaterHeader));
+
+        if (!isDatabaseStorageEnabled()) {
+          projects = JSON.parse(rawBody);
+          if (!Array.isArray(projects)) {
+            return res.status(400).json({ success: false, error: 'projects array required' });
+          }
+          projectIds = projects.map((project) => project.id);
+        }
+      } else {
+        const { projects: legacyProjects, updater: legacyUpdater, clientId: legacyClientId } = JSON.parse(rawBody);
+        if (!Array.isArray(legacyProjects)) {
+          return res.status(400).json({ success: false, error: 'projects array required' });
+        }
+        projects = legacyProjects;
+        projectIds = projects.map((project) => project.id);
+        updater = legacyUpdater || updater;
+        clientId = legacyClientId || clientId;
+      }
+    } catch (err) {
+      console.error('Invalid project sync request:', err);
+      return res.status(400).json({ success: false, error: 'Invalid project sync payload.' });
+    }
+
+    try {
+      const count = projects
+        ? (await writeProjectsToStore(projects), projects.length)
+        : await writeStoredJsonText('projects', rawBody);
+      broadcastProjectUpdatedIds(projectIds, updater, clientId);
+      return res.json({ success: true, count, message: 'Projects saved and synchronized' });
     } catch (err) {
       console.error('Error saving projects to persistent storage:', err);
       return res.status(500).json({ success: false, error: 'Failed to save projects.' });
     }
-    res.json({ success: true, count: projects.length, message: 'Projects saved and synchronized' });
   });
 
   // GET /api/projects/:id - get single project
