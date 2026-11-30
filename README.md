@@ -34,4 +34,16 @@ The server converts each uploaded DWG to ACAD2018 DXF in a temporary directory, 
 
 The `render.yaml` Blueprint deploys the frontend and Express API together as one Node web service. In Render, create a new **Blueprint** from this GitHub repository and select the `main` branch. Render will build the Vite app, start the Express server, and provide a public `onrender.com` URL when deployment is ready.
 
-The free service uses an ephemeral filesystem. User registrations and project changes written by the server can be lost when the service restarts or redeploys. Use a persistent disk or move application data to a managed database before relying on this deployment for durable or production data. DWG conversion also requires ODA File Converter, which is not included in the hosted service.
+### Keep project data between restarts
+
+Without `DATABASE_URL`, the server continues to use local JSON files. Render's free web service has an ephemeral filesystem, so use a PostgreSQL database for persistent project and account data.
+
+1. Create a Supabase project on the Free plan. Choose a region near the Render service and save the database password securely.
+2. In Supabase, open **Connect** and choose the **Session pooler** connection string. Replace its password placeholder with the password you saved.
+3. In Render, open the `dpr-suite` web service, then **Environment**. Add `DATABASE_URL` with the full pooler connection string as its value, and save the changes.
+4. Wait for Render to redeploy. On startup, the app creates its state table and imports `data/projects.json` and `data/users.json` only if those keys are not already in the database.
+5. Open `/api/health` on the deployed site. The response should show `"storage":"postgresql"`.
+
+Treat `DATABASE_URL` as a password: enter it only in Render's environment settings, never commit it or send it in chat. Supabase Free currently includes 500 MB per project and pauses projects after a week of inactivity; resume a paused project from Supabase. Check its current limits before using this for important site records. Back up the database regularly. The initial import uses the JSON files in the deployed GitHub revision; changes that were lost from Render's temporary filesystem cannot be recovered by this import and may need to be re-entered.
+
+DWG conversion also requires ODA File Converter, which is not included in the hosted service.

@@ -7,6 +7,12 @@ import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import DxfParser from 'dxf-parser';
+import {
+  initializeDataStore,
+  isDatabaseStorageEnabled,
+  readStoredValue,
+  writeStoredValue,
+} from './serverDataStore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -245,7 +251,39 @@ function writeProjectsToDisk(projects: any[]): void {
   }
 }
 
+async function readUsersFromStore(): Promise<any[]> {
+  if (!isDatabaseStorageEnabled()) return readUsersFromDisk();
+  return (await readStoredValue<any[]>('users')) || [];
+}
+
+async function writeUsersToStore(users: any[]): Promise<void> {
+  if (!isDatabaseStorageEnabled()) {
+    writeUsersToDisk(users);
+    return;
+  }
+  await writeStoredValue('users', users);
+}
+
+async function readProjectsFromStore(): Promise<any[]> {
+  if (!isDatabaseStorageEnabled()) return readProjectsFromDisk();
+  return (await readStoredValue<any[]>('projects')) || [];
+}
+
+async function writeProjectsToStore(projects: any[]): Promise<void> {
+  if (!isDatabaseStorageEnabled()) {
+    writeProjectsToDisk(projects);
+    return;
+  }
+  await writeStoredValue('projects', projects);
+}
+
 async function startServer() {
+  await initializeDataStore({
+    projects: readProjectsFromDisk(),
+    users: readUsersFromDisk(),
+  });
+  console.log(`Application data storage: ${isDatabaseStorageEnabled() ? 'PostgreSQL' : 'local JSON files'}`);
+
   const app = express();
   const PORT = Number(process.env.PORT) || 3001;
   const projectPayloadLimit = '250mb';
@@ -261,6 +299,7 @@ async function startServer() {
     res.json({
       status: 'healthy',
       service: 'DPR Construction CAD Suite API',
+      storage: isDatabaseStorageEnabled() ? 'postgresql' : 'local-json',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
     });
@@ -269,14 +308,20 @@ async function startServer() {
   // --- AUTHENTICATION ROUTES (/api/auth/*) ---
 
   // POST /api/auth/login - Login with username & password
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
     const { username, password } = req.body;
     if (!username || !password) {
       return res.status(400).json({ success: false, error: 'Username and password are required.' });
     }
 
     const cleanUsername = String(username).trim().toLowerCase();
-    const users = readUsersFromDisk();
+    let users: any[];
+    try {
+      users = await readUsersFromStore();
+    } catch (err) {
+      console.error('Error reading users from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Could not load user accounts.' });
+    }
     const user = users.find((u: any) => u.username.toLowerCase() === cleanUsername);
 
     if (!user) {
@@ -298,7 +343,7 @@ async function startServer() {
   });
 
   // POST /api/auth/register - Create new engineer account
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
     const { username, password, name, role, department, radioChannel, phone, email } = req.body;
 
     if (!username || !password || !name) {
@@ -313,7 +358,13 @@ async function startServer() {
       return res.status(400).json({ success: false, error: 'Password must be at least 5 characters.' });
     }
 
-    const users = readUsersFromDisk();
+    let users: any[];
+    try {
+      users = await readUsersFromStore();
+    } catch (err) {
+      console.error('Error reading users from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Could not load user accounts.' });
+    }
     if (users.some((u: any) => u.username.toLowerCase() === cleanUsername)) {
       return res.status(409).json({ success: false, error: 'This username is already taken. Please pick another.' });
     }
@@ -340,7 +391,7 @@ async function startServer() {
 
     users.push(newUser);
     try {
-      writeUsersToDisk(users);
+      await writeUsersToStore(users);
     } catch (err) {
       console.error('Error saving new user:', err);
       return res.status(500).json({ success: false, error: 'Failed to create user account on server.' });
@@ -356,7 +407,7 @@ async function startServer() {
   });
 
   // GET /api/auth/me - Verify current session token
-  app.get('/api/auth/me', (req: Request, res: Response) => {
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : (req.query.token as string);
 
@@ -369,7 +420,13 @@ async function startServer() {
       return res.status(401).json({ success: false, error: 'Invalid or expired session token.' });
     }
 
-    const users = readUsersFromDisk();
+    let users: any[];
+    try {
+      users = await readUsersFromStore();
+    } catch (err) {
+      console.error('Error reading users from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Could not load user accounts.' });
+    }
     const user = users.find((u: any) => u.id === decoded.id);
     if (!user) {
       return res.status(404).json({ success: false, error: 'User profile not found.' });
@@ -382,8 +439,14 @@ async function startServer() {
   });
 
   // GET /api/auth/users - List team engineers (sanitized)
-  app.get('/api/auth/users', (req: Request, res: Response) => {
-    const users = readUsersFromDisk();
+  app.get('/api/auth/users', async (req: Request, res: Response) => {
+    let users: any[];
+    try {
+      users = await readUsersFromStore();
+    } catch (err) {
+      console.error('Error reading users from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Could not load team engineers.' });
+    }
     res.json({
       success: true,
       count: users.length,
@@ -441,19 +504,24 @@ async function startServer() {
   });
 
   // GET /api/projects - list all projects
-  app.get('/api/projects', (req: Request, res: Response) => {
-    const projects = readProjectsFromDisk();
-    res.json({ success: true, count: projects.length, data: projects });
+  app.get('/api/projects', async (req: Request, res: Response) => {
+    try {
+      const projects = await readProjectsFromStore();
+      res.json({ success: true, count: projects.length, data: projects });
+    } catch (err) {
+      console.error('Error reading projects from persistent storage:', err);
+      res.status(500).json({ success: false, error: 'Failed to load projects.' });
+    }
   });
 
   // POST /api/projects - save or sync all projects (with live broadcast)
-  app.post('/api/projects', (req: Request, res: Response) => {
+  app.post('/api/projects', async (req: Request, res: Response) => {
     const { projects, updater, clientId } = req.body;
     if (!Array.isArray(projects)) {
       return res.status(400).json({ success: false, error: 'projects array required' });
     }
     try {
-      writeProjectsToDisk(projects);
+      await writeProjectsToStore(projects);
       // Real-time broadcast to all other connected engineers!
       broadcastSyncEvent(
         'PROJECT_UPDATED',
@@ -465,15 +533,21 @@ async function startServer() {
         clientId
       );
     } catch (err) {
-      console.error('Error writing projects.json:', err);
-      return res.status(500).json({ success: false, error: 'Failed to save projects to disk' });
+      console.error('Error saving projects to persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save projects.' });
     }
     res.json({ success: true, count: projects.length, message: 'Projects saved and synchronized' });
   });
 
   // GET /api/projects/:id - get single project
-  app.get('/api/projects/:id', (req: Request, res: Response) => {
-    const projects = readProjectsFromDisk();
+  app.get('/api/projects/:id', async (req: Request, res: Response) => {
+    let projects: any[];
+    try {
+      projects = await readProjectsFromStore();
+    } catch (err) {
+      console.error('Error reading projects from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to load projects.' });
+    }
     const proj = projects.find((p: any) => p.id === req.params.id);
     if (!proj) {
       return res.status(404).json({ success: false, error: 'Project not found' });
@@ -482,8 +556,14 @@ async function startServer() {
   });
 
   // POST /api/projects/:id/dpr - append DPR record (with live broadcast)
-  app.post('/api/projects/:id/dpr', (req: Request, res: Response) => {
-    const projects = readProjectsFromDisk();
+  app.post('/api/projects/:id/dpr', async (req: Request, res: Response) => {
+    let projects: any[];
+    try {
+      projects = await readProjectsFromStore();
+    } catch (err) {
+      console.error('Error reading projects from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to load projects.' });
+    }
     const projectIndex = projects.findIndex((p: any) => p.id === req.params.id);
     if (projectIndex === -1) {
       return res.status(404).json({ success: false, error: 'Project not found' });
@@ -497,15 +577,15 @@ async function startServer() {
     projects[projectIndex].dprRecords = [newRecord, ...(projects[projectIndex].dprRecords || [])];
     projects[projectIndex].updatedAt = new Date().toISOString();
     try {
-      writeProjectsToDisk(projects);
+      await writeProjectsToStore(projects);
       broadcastSyncEvent('PROJECT_UPDATED', {
         projects,
         updater: { name: newRecord.engineerName || 'Site Engineer', role: 'DPR Execution' },
         timestamp: new Date().toISOString(),
       });
     } catch (err) {
-      console.error('Error writing projects.json:', err);
-      return res.status(500).json({ success: false, error: 'Failed to save DPR record to disk' });
+      console.error('Error saving DPR record to persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save DPR record.' });
     }
 
     res.json({ success: true, data: newRecord });
@@ -652,9 +732,15 @@ async function startServer() {
   });
 
   // GET /api/reports/analytics/:projectId - server-side analytical rollups
-  app.get('/api/reports/analytics/:projectId', (req: Request, res: Response) => {
-    const projects = readProjectsFromDisk();
-    const proj = projects.find((p: any) => p.id === req.params.id);
+  app.get('/api/reports/analytics/:projectId', async (req: Request, res: Response) => {
+    let projects: any[];
+    try {
+      projects = await readProjectsFromStore();
+    } catch (err) {
+      console.error('Error reading projects from persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to load projects.' });
+    }
+    const proj = projects.find((p: any) => p.id === req.params.projectId);
     if (!proj) {
       return res.status(404).json({ success: false, error: 'Project not found' });
     }

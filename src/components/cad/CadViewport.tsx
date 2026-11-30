@@ -386,34 +386,38 @@ const projectPointToWallLine = (
   preferredEntityId?: string,
   excludedEntityIds?: ReadonlySet<string>
 ): { point: CadPoint; entityId: string } | null => {
-  let closest: { point: CadPoint; entityId: string; distance: number } | null = null;
-  let preferredMatch: { point: CadPoint; entityId: string; distance: number } | null = null;
+  const matches: { point: CadPoint; entityId: string; distance: number }[] = [];
+  for (const entity of drawing.entities) {
+    if (!isWallLayer(entity.layer)) continue;
+    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type) || !drawing.layers[entity.layer]?.visible) continue;
+    if (excludedEntityIds?.has(entity.id)) continue;
 
-  drawing.entities.forEach((entity) => {
-    if (!isWallLayer(entity.layer)) return;
-    if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(entity.type) || !drawing.layers[entity.layer]?.visible) return;
-    if (excludedEntityIds?.has(entity.id)) return;
-
-    entitySegments(entity).forEach(([start, end]) => {
+    for (const [start, end] of entitySegments(entity)) {
       const dx = end.x - start.x;
       const dy = end.y - start.y;
       const lengthSquared = dx * dx + dy * dy;
-      if (!lengthSquared) return;
+      if (!lengthSquared) continue;
       const ratio = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
       const projected = { x: start.x + ratio * dx, y: start.y + ratio * dy };
       const distance = distanceBetween(point, projected);
       if (distance <= tolerance) {
-        if (preferredEntityId && entity.id === preferredEntityId) {
-          if (!preferredMatch || distance < preferredMatch.distance) {
-            preferredMatch = { point: projected, entityId: entity.id, distance };
-          }
-        }
-        if (!closest || distance < closest.distance) {
-          closest = { point: projected, entityId: entity.id, distance };
-        }
+        matches.push({ point: projected, entityId: entity.id, distance });
       }
-    });
-  });
+    }
+  }
+
+  const closest = matches.reduce<typeof matches[number] | null>(
+    (best, match) => !best || match.distance < best.distance ? match : best,
+    null
+  );
+  const preferredMatch = preferredEntityId
+    ? matches
+        .filter((match) => match.entityId === preferredEntityId)
+        .reduce<typeof matches[number] | null>(
+          (best, match) => !best || match.distance < best.distance ? match : best,
+          null
+        )
+    : null;
 
   const preferredTieTolerance = tolerance * 0.05;
   const selected = preferredMatch && closest &&
