@@ -49,6 +49,7 @@ import { BoqView } from './components/projects/BoqView';
 import { ReportsView } from './components/reports/ReportsView';
 import { DprCalendarView } from './components/dpr/DprCalendarView';
 import { RectificationView } from './components/rectification/RectificationView';
+import { StoreView } from './components/store/StoreView';
 import { RaiseTicketModal } from './components/rectification/RaiseTicketModal';
 import { parseExtractorFile, mapExtractorSummaryToProjectScope, type ExtractorSummaryData } from './utils/extractorImport';
 import { User } from './types/auth';
@@ -1885,22 +1886,25 @@ export default function App() {
             />
           )}
 
-          {(activeView === 'store' || activeView === 'materials' || activeView === 'drawing-register') && (
+          {(activeView === 'store' || activeView === 'materials') && (
+            <StoreView
+              project={currentProject}
+              receivedBy={currentUser?.name || 'Site Store'}
+              initialTab={activeView === 'materials' ? 'receipts' : 'stock'}
+              onUpdateProject={(updatedProject) => {
+                updateProjectsState(projects.map((project) =>
+                  project.id === updatedProject.id ? updatedProject : project
+                ));
+              }}
+            />
+          )}
+
+          {activeView === 'drawing-register' && (
             <div className="flex-1 overflow-y-auto bg-neutral-950 p-6 text-xs">
               <section className="mx-auto max-w-4xl rounded-lg border border-neutral-800 bg-neutral-900 p-6">
-                <h2 className="text-base font-semibold text-neutral-100">
-                  {activeView === 'store'
-                    ? 'Store'
-                    : activeView === 'materials'
-                      ? 'Materials Received on Site'
-                      : 'Drawing Register'}
-                </h2>
+                <h2 className="text-base font-semibold text-neutral-100">Drawing Register</h2>
                 <p className="mt-2 text-neutral-400">
-                  This workspace is reserved for {activeView === 'store'
-                    ? 'project store and inventory management.'
-                    : activeView === 'materials'
-                      ? 'tracking materials received at the site.'
-                      : 'tracking project drawings and their revisions.'}
+                  This workspace is reserved for tracking project drawings and their revisions.
                 </p>
                 <p className="mt-1 text-neutral-500">The page is not configured yet.</p>
               </section>

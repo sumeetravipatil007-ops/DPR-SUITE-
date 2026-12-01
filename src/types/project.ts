@@ -205,6 +205,54 @@ export interface DPRRecord {
   blockworkProgress?: BlockworkProgress;
 }
 
+export type MaterialCategory = 'Civil' | 'Plumbing' | 'Electrical' | 'HVAC' | 'Other';
+export type MaterialUnit = 'No.' | 'bag' | 'kg' | 'tonne' | 'm' | 'm²' | 'm³' | 'litre' | 'box' | 'roll' | 'sheet';
+
+export interface StoreMaterial {
+  id: string;
+  name: string;
+  category: MaterialCategory;
+  unit: MaterialUnit;
+  reorderLevel: number;
+  createdAt: string;
+}
+
+export interface MaterialReceipt {
+  id: string;
+  materialId: string;
+  date: string;
+  quantity: number;
+  supplier: string;
+  reference: string;
+  remarks: string;
+  receivedBy: string;
+  createdAt: string;
+}
+
+export interface MaterialUsageRate {
+  id: string;
+  materialId: string;
+  activity: ConstructionActivityType;
+  dprUnit: DPRRecord['unit'];
+  quantityPerDprUnit: number;
+  validFrom: string;
+}
+
+export type MachineryCondition = 'Working' | 'Under Maintenance' | 'Out of Order';
+
+export interface SiteMachinery {
+  id: string;
+  name: string;
+  assetCode: string;
+  condition: MachineryCondition;
+  issuedForWork: boolean;
+  assignedTo: string;
+  location: string;
+  warrantyUntil: string;
+  photoDataUrl?: string;
+  updatedAt: string;
+}
+
 export interface Floor {
   id: string;
   name: string; // e.g. "Basement Level", "Ground Floor", "First Floor", "Second Floor"
@@ -236,6 +284,10 @@ export interface Project {
   wipMarkers?: WipMarker[];
   workScopeTotals?: ProjectWorkScopeTotals;
   boqQuantities?: Partial<Record<ConstructionActivityType, number>>;
+  storeMaterials?: StoreMaterial[];
+  materialReceipts?: MaterialReceipt[];
+  materialUsageRates?: MaterialUsageRate[];
+  siteMachinery?: SiteMachinery[];
   createdAt: string;
   updatedAt: string;
 }

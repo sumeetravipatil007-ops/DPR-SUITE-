@@ -47,3 +47,11 @@ Without `DATABASE_URL`, the server continues to use local JSON files. Render's f
 Treat `DATABASE_URL` as a password: enter it only in Render's environment settings, never commit it or send it in chat. Supabase Free currently includes 500 MB per project and pauses projects after a week of inactivity; resume a paused project from Supabase. Check its current limits before using this for important site records. Back up the database regularly. The initial import uses the JSON files in the deployed GitHub revision; changes that were lost from Render's temporary filesystem cannot be recovered by this import and may need to be re-entered.
 
 DWG conversion also requires ODA File Converter, which is not included in the hosted service.
+
+### Project Store
+
+The **Store** workspace tracks materials and equipment separately for each project. Add materials with a stock unit and reorder threshold, then record each delivery in **Incoming** with its quantity, date, supplier, and challan or invoice reference. The current balance is calculated as received quantity minus usage derived from saved DPR records.
+
+In **DPR usage rates**, configure a material consumption rate for a DPR activity and quantity unit, with an effective date. For example, configure the number of blocks used per m³ of Brickwork using the selected block size and mortar allowance. Matching DPR entries calculate consumption automatically; when DPR quantities are edited, the balance recalculates. Low and negative stock is flagged but does not prevent engineers from recording work. Review rates with the site team; the software does not assume a universal material recipe.
+
+The **Machinery** tab keeps a per-project equipment register with a compressed photo, condition, issue status, assigned labour, location, and warranty end date. Photos are resized in the browser before saving. Keep the project's data backed by the configured PostgreSQL database for persistence across hosted service restarts.
