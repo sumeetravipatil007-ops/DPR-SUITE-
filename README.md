@@ -50,7 +50,7 @@ DWG conversion also requires ODA File Converter, which is not included in the ho
 
 ### Project Store
 
-The **Store** workspace tracks materials and equipment separately for each project. Add materials with a stock unit and reorder threshold, then record each delivery in **Incoming** with its quantity, date, supplier, and challan or invoice reference. The current balance is calculated as received quantity minus usage derived from saved DPR records.
+The **Store** workspace tracks materials and equipment separately for each project. Add materials with a stock unit and reorder threshold, then record each delivery in **Incoming** with its quantity, date, make/manufacturer, supplier, and challan or invoice reference. The **List of materials** tab sorts the project's materials A to Z; select a material to see its delivery ledger with make/company, received date, delivery quantity, previous cumulative received quantity, and new cumulative received quantity. The current balance is calculated as received quantity minus usage derived from saved DPR records.
 
 In **DPR usage rates**, configure a material consumption rate for a DPR activity and quantity unit, with an effective date. For example, configure the number of blocks used per m³ of Brickwork using the selected block size and mortar allowance. Matching DPR entries calculate consumption automatically; when DPR quantities are edited, the balance recalculates. Low and negative stock is flagged but does not prevent engineers from recording work. Review rates with the site team; the software does not assume a universal material recipe.
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DPRRecord, MaterialReceipt, MaterialUsageRate, StoreMaterial } from '../types/project';
-import { calculateMaterialBalances } from './storeInventory';
+import { calculateMaterialBalances, getMaterialReceiptLedger } from './storeInventory';
 
 test('material balance applies configured rates by DPR activity, unit, and effective date', () => {
   const materials = [{ id: 'block', name: 'Concrete block', category: 'Civil', unit: 'No.', reorderLevel: 10 }] as StoreMaterial[];
@@ -30,4 +30,22 @@ test('material balance warns through a negative remaining quantity instead of bl
   const records = [{ id: 'dpr', activity: 'Concrete', quantity: 1, unit: 'm³', date: '2026-01-02' }] as DPRRecord[];
 
   assert.equal(calculateMaterialBalances(materials, [], rates, records).cement.remaining, -8);
+});
+
+test('material receipt ledger sorts by date and calculates previous and cumulative quantities', () => {
+  const receipts = [
+    { id: 'later', materialId: 'cement', date: '2026-03-02', quantity: 20, createdAt: '2026-03-02T10:00:00Z' },
+    { id: 'first', materialId: 'cement', date: '2026-03-01', quantity: 100, createdAt: '2026-03-01T10:00:00Z' },
+    { id: 'same-day', materialId: 'cement', date: '2026-03-02', quantity: 5, createdAt: '2026-03-02T09:00:00Z' },
+  ] as MaterialReceipt[];
+
+  assert.deepEqual(getMaterialReceiptLedger(receipts).map((row) => ({
+    id: row.receipt.id,
+    previousQuantity: row.previousQuantity,
+    cumulativeQuantity: row.cumulativeQuantity,
+  })), [
+    { id: 'first', previousQuantity: 0, cumulativeQuantity: 100 },
+    { id: 'same-day', previousQuantity: 100, cumulativeQuantity: 105 },
+    { id: 'later', previousQuantity: 105, cumulativeQuantity: 125 },
+  ]);
 });

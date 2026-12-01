@@ -6,10 +6,12 @@ import {
   CheckCircle2,
   ClipboardList,
   Edit2,
+  List,
   PackagePlus,
   Plus,
   Save,
   Settings2,
+  ChevronLeft,
   Wrench,
 } from 'lucide-react';
 import {
@@ -23,9 +25,9 @@ import {
   SiteMachinery,
   StoreMaterial,
 } from '../../types/project';
-import { calculateMaterialBalances } from '../../utils/storeInventory';
+import { calculateMaterialBalances, getMaterialReceiptLedger } from '../../utils/storeInventory';
 
-type StoreTab = 'stock' | 'receipts' | 'rates' | 'machinery';
+type StoreTab = 'stock' | 'materials' | 'receipts' | 'rates' | 'machinery';
 
 interface StoreViewProps {
   project: Project;
@@ -81,10 +83,15 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
   const [photo, setPhoto] = useState('');
   const [editingMachineryId, setEditingMachineryId] = useState<string | null>(null);
   const [editingPhoto, setEditingPhoto] = useState<string | undefined>();
+  const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
   const materials = project.storeMaterials || [];
   const receipts = project.materialReceipts || [];
   const usageRates = project.materialUsageRates || [];
   const machinery = project.siteMachinery || [];
+  const sortedMaterials = useMemo(
+    () => materials.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    [materials],
+  );
   const balances = useMemo(
     () => calculateMaterialBalances(materials, receipts, usageRates, project.dprRecords || []),
     [materials, receipts, usageRates, project.dprRecords],
@@ -139,6 +146,7 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
       materialId,
       date,
       quantity,
+      manufacturer: String(form.get('manufacturer') || '').trim(),
       supplier: String(form.get('supplier') || '').trim(),
       reference: String(form.get('reference') || '').trim(),
       remarks: String(form.get('remarks') || '').trim(),
@@ -228,6 +236,7 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
 
   const tabs: Array<{ id: StoreTab; label: string; icon: typeof Boxes }> = [
     { id: 'stock', label: 'Stock', icon: Boxes },
+    { id: 'materials', label: 'List of materials', icon: List },
     { id: 'receipts', label: 'Incoming', icon: PackagePlus },
     { id: 'rates', label: 'DPR usage rates', icon: Settings2 },
     { id: 'machinery', label: 'Machinery', icon: Wrench },
@@ -256,7 +265,7 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
 
         <div className="flex gap-1 overflow-x-auto rounded-lg border border-neutral-800 bg-neutral-900 p-1">
           {tabs.map(({ id, label, icon: Icon }) => (
-            <button key={id} type="button" onClick={() => { setTab(id); setError(''); }}
+            <button key={id} type="button" onClick={() => { setTab(id); setError(''); if (id === 'materials') setSelectedMaterialId(null); }}
               className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm ${tab === id ? 'bg-neutral-800 text-cyan-200' : 'text-neutral-400 hover:bg-neutral-800/60 hover:text-neutral-200'}`}>
               <Icon className="h-4 w-4" />{label}
             </button>
@@ -264,6 +273,94 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
         </div>
 
         {error && <div role="alert" className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">{error}</div>}
+
+        {tab === 'materials' && (() => {
+          const selectedMaterial = materials.find((material) => material.id === selectedMaterialId);
+          if (!selectedMaterial) {
+            return (
+              <section className={panelClass}>
+                <div className="mb-4">
+                  <h2 className="font-semibold text-neutral-100">List of materials</h2>
+                  <p className="mt-1 text-neutral-500">All project materials, sorted A to Z. Select a material to view its delivery history.</p>
+                </div>
+                {sortedMaterials.length === 0 ? (
+                  <p className="py-8 text-center text-neutral-500">No materials have been added to this project yet.</p>
+                ) : (
+                  <div className="divide-y divide-neutral-800">
+                    {sortedMaterials.map((material) => {
+                      const balance = balances[material.id];
+                      return (
+                        <button key={material.id} type="button" onClick={() => setSelectedMaterialId(material.id)}
+                          className="flex w-full items-center justify-between gap-3 rounded-md px-3 py-3 text-left hover:bg-neutral-800/60">
+                          <span className="min-w-0">
+                            <span className="block truncate font-medium text-neutral-100">{material.name}</span>
+                            <span className="mt-0.5 block text-neutral-500">{material.category} · {material.unit}</span>
+                          </span>
+                          <span className="shrink-0 text-right">
+                            <span className="block tabular-nums text-neutral-200">{formatQty(balance?.received || 0)} {material.unit}</span>
+                            <span className="block text-[10px] text-neutral-500">total received</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          }
+
+          const ledger = getMaterialReceiptLedger(receipts.filter((receipt) => receipt.materialId === selectedMaterial.id));
+          const balance = balances[selectedMaterial.id];
+          return (
+            <section className={panelClass}>
+              <button type="button" onClick={() => setSelectedMaterialId(null)}
+                className="mb-4 inline-flex items-center gap-1 rounded px-2 py-1 text-cyan-300 hover:bg-neutral-800">
+                <ChevronLeft className="h-4 w-4" />All materials
+              </button>
+              <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <p className="text-[10px] uppercase tracking-[0.18em] text-cyan-400">{selectedMaterial.category} · {selectedMaterial.unit}</p>
+                  <h2 className="mt-1 text-lg font-semibold text-neutral-100">{selectedMaterial.name}</h2>
+                </div>
+                <div className="rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2">
+                  <p className="text-neutral-500">Current balance after DPR usage</p>
+                  <p className={`mt-1 font-semibold tabular-nums ${balance.remaining < 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                    {formatQty(balance.remaining)} {selectedMaterial.unit}
+                  </p>
+                </div>
+              </div>
+              <p className="mb-3 text-neutral-500">Delivery history, oldest first. Previous quantity is the total received before this delivery; cumulative quantity includes this delivery.</p>
+              {ledger.length === 0 ? (
+                <p className="py-8 text-center text-neutral-500">No deliveries recorded for this material yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[720px] text-left">
+                    <thead className="text-[10px] uppercase tracking-wide text-neutral-500">
+                      <tr>
+                        <th className="p-2">A) Material Make (Company)</th>
+                        <th className="p-2">B) Received date</th>
+                        <th className="p-2 text-right">C) QTY</th>
+                        <th className="p-2 text-right">D) Previous QTY</th>
+                        <th className="p-2 text-right">E) Cumulative QTY</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ledger.map(({ receipt, previousQuantity, cumulativeQuantity }) => (
+                        <tr key={receipt.id} className="border-t border-neutral-800">
+                          <td className="p-2 text-neutral-200">{receipt.manufacturer || 'Not specified'}</td>
+                          <td className="p-2 text-neutral-400">{receipt.date}</td>
+                          <td className="p-2 text-right tabular-nums text-neutral-200">{formatQty(receipt.quantity)} {selectedMaterial.unit}</td>
+                          <td className="p-2 text-right tabular-nums text-neutral-400">{formatQty(previousQuantity)} {selectedMaterial.unit}</td>
+                          <td className="p-2 text-right font-semibold tabular-nums text-cyan-200">{formatQty(cumulativeQuantity)} {selectedMaterial.unit}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
         {tab === 'stock' && (
           <section className={panelClass}>
@@ -310,6 +407,7 @@ export const StoreView: React.FC<StoreViewProps> = ({ project, receivedBy = 'Sit
                 <label className="space-y-1 text-neutral-400">Material<select className={inputClass} name="materialId" required>{materials.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.unit})</option>)}</select></label>
                 <label className="space-y-1 text-neutral-400">Quantity received<input className={inputClass} name="quantity" type="number" min="0.001" step="any" required /></label>
                 <label className="space-y-1 text-neutral-400">Delivery date<input className={inputClass} name="date" type="date" defaultValue={today()} required /></label>
+                <label className="space-y-1 text-neutral-400">Material Make / Company<input className={inputClass} name="manufacturer" placeholder="Manufacturer / brand" /></label>
                 <label className="space-y-1 text-neutral-400">Supplier<input className={inputClass} name="supplier" placeholder="Supplier name" /></label>
                 <label className="space-y-1 text-neutral-400">Invoice / challan no.<input className={inputClass} name="reference" placeholder="Optional reference" /></label>
                 <label className="space-y-1 text-neutral-400 sm:col-span-2">Remarks<input className={inputClass} name="remarks" placeholder="Delivery notes" /></label>

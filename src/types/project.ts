@@ -222,6 +222,7 @@ export interface MaterialReceipt {
   materialId: string;
   date: string;
   quantity: number;
+  manufacturer?: string;
   supplier: string;
   reference: string;
   remarks: string;

@@ -6,6 +6,26 @@ export interface MaterialBalance {
   remaining: number;
 }
 
+export interface MaterialReceiptLedgerRow {
+  receipt: MaterialReceipt;
+  previousQuantity: number;
+  cumulativeQuantity: number;
+}
+
+export function getMaterialReceiptLedger(receipts: MaterialReceipt[]): MaterialReceiptLedgerRow[] {
+  const orderedReceipts = receipts.slice().sort((a, b) =>
+    a.date.localeCompare(b.date) ||
+    a.createdAt.localeCompare(b.createdAt) ||
+    a.id.localeCompare(b.id)
+  );
+  let cumulativeQuantity = 0;
+  return orderedReceipts.map((receipt) => {
+    const previousQuantity = cumulativeQuantity;
+    cumulativeQuantity += receipt.quantity;
+    return { receipt, previousQuantity, cumulativeQuantity };
+  });
+}
+
 export function calculateMaterialBalances(
   materials: StoreMaterial[],
   receipts: MaterialReceipt[],
