@@ -85,7 +85,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950 p-0 sm:p-6 animate-fadeIn select-none">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-neutral-950 p-0 sm:p-6 animate-fadeIn select-none">
       <div className="h-[100dvh] sm:h-auto sm:max-h-[92vh] bg-neutral-900 border-0 sm:border sm:border-neutral-700/80 rounded-none sm:rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden text-neutral-100 flex flex-col">
         {/* Header Branding */}
         <div className="p-4 sm:p-5 bg-gradient-to-r from-neutral-950 via-neutral-900 to-cyan-950/60 border-b border-neutral-800 flex items-center justify-between">

@@ -1456,12 +1456,13 @@ export default function App() {
     setActiveView('cad');
   };
 
-  if (isLoginModalOpen && !currentUser) {
+  if (isLoginModalOpen || !currentUser) {
     return (
       <LoginModal
         isOpen
         onSuccess={handleLoginSuccess}
-        canClose={false}
+        onCancel={() => setIsLoginModalOpen(false)}
+        canClose={!!currentUser}
       />
     );
   }
@@ -1472,6 +1473,9 @@ export default function App() {
         <WorkspaceSetupModal
           isOpen={isWorkspaceSetupOpen}
           initialMode={workspaceSetupMode}
+          currentUserName={currentUser.name}
+          currentUsername={currentUser.username}
+          onSwitchAccount={handleLogout}
           onCreateProject={handleCreateWorkspaceProject}
           onJoinProject={handleJoinWorkspaceProject}
         />
@@ -2261,6 +2265,9 @@ export default function App() {
       <WorkspaceSetupModal
         isOpen={isWorkspaceSetupOpen}
         initialMode={workspaceSetupMode}
+        currentUserName={currentUser.name}
+        currentUsername={currentUser.username}
+        onSwitchAccount={handleLogout}
         onClose={() => setIsWorkspaceSetupOpen(false)}
         onCreateProject={handleCreateWorkspaceProject}
         onJoinProject={handleJoinWorkspaceProject}

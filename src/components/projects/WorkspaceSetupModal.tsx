@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
-import { Building2, KeyRound, Plus, Users, X } from 'lucide-react';
+import { Building2, KeyRound, LogOut, Plus, Users, X } from 'lucide-react';
 
 interface WorkspaceSetupModalProps {
   isOpen: boolean;
   onClose?: () => void;
   initialMode?: 'create' | 'join';
+  currentUserName?: string;
+  currentUsername?: string;
+  onSwitchAccount?: () => void;
   onCreateProject: (name: string, location: string, client: string) => Promise<void>;
   onJoinProject: (code: string) => Promise<string | null>;
 }
@@ -13,6 +16,9 @@ export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
   isOpen,
   initialMode = 'create',
   onClose,
+  currentUserName,
+  currentUsername,
+  onSwitchAccount,
   onCreateProject,
   onJoinProject,
 }) => {
@@ -123,6 +129,23 @@ export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
             </form>
           )}
         </div>
+
+        {onSwitchAccount && (
+          <div className="flex items-center justify-between gap-3 border-t border-neutral-800 bg-neutral-950/60 px-4 py-3 text-xs rounded-b-2xl">
+            <div className="min-w-0 truncate text-neutral-400">
+              Signed in as <span className="font-semibold text-neutral-200">{currentUserName || 'Engineer'}</span>
+              {currentUsername && <span className="ml-1 font-mono text-[10px] text-neutral-500">(@{currentUsername})</span>}
+            </div>
+            <button
+              type="button"
+              onClick={onSwitchAccount}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-1.5 font-semibold text-neutral-200 hover:bg-neutral-800"
+            >
+              <LogOut className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Log In / Switch</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
