@@ -644,38 +644,31 @@ async function startServer() {
     }
   });
 
-  // POST /api/projects - save or sync all projects (with live broadcast)
+  // POST /api/projects - merge/upsert user's projects into store (with live broadcast)
   app.post('/api/projects', express.raw({ type: 'application/json', limit: projectPayloadLimit }), async (req: Request, res: Response) => {
     const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
-    let projects: any[] | null = null;
+    let incomingProjects: any[] = [];
     let updater: { name: string; role: string } = { name: 'A team engineer', role: 'Engineer' };
     let clientId = req.get('x-client-id') || undefined;
     let projectIds: string[] = [];
 
     try {
       if (rawBody.trimStart().startsWith('[')) {
-        const idsHeader = req.get('x-project-ids');
         const updaterHeader = req.get('x-project-updater');
-        projectIds = idsHeader ? JSON.parse(idsHeader) : [];
-        if (!Array.isArray(projectIds) || projectIds.some((id) => typeof id !== 'string')) {
-          return res.status(400).json({ success: false, error: 'Valid project IDs are required.' });
-        }
         if (updaterHeader) updater = JSON.parse(decodeURIComponent(updaterHeader));
-
-        if (!isDatabaseStorageEnabled()) {
-          projects = JSON.parse(rawBody);
-          if (!Array.isArray(projects)) {
-            return res.status(400).json({ success: false, error: 'projects array required' });
-          }
-          projectIds = projects.map((project) => project.id);
+        const parsed = JSON.parse(rawBody);
+        if (!Array.isArray(parsed)) {
+          return res.status(400).json({ success: false, error: 'projects array required' });
         }
+        incomingProjects = parsed;
+        projectIds = incomingProjects.map((project) => project.id);
       } else {
         const { projects: legacyProjects, updater: legacyUpdater, clientId: legacyClientId } = JSON.parse(rawBody);
         if (!Array.isArray(legacyProjects)) {
           return res.status(400).json({ success: false, error: 'projects array required' });
         }
-        projects = legacyProjects;
-        projectIds = projects.map((project) => project.id);
+        incomingProjects = legacyProjects;
+        projectIds = incomingProjects.map((project) => project.id);
         updater = legacyUpdater || updater;
         clientId = legacyClientId || clientId;
       }
@@ -685,14 +678,65 @@ async function startServer() {
     }
 
     try {
-      const count = projects
-        ? (await writeProjectsToStore(projects), projects.length)
-        : await writeStoredJsonText('projects', rawBody);
+      const existingProjects = await readProjectsFromStore();
+      const mergedById = new Map<string, any>();
+      for (const existing of existingProjects) {
+        if (existing?.id) mergedById.set(existing.id, existing);
+      }
+
+      for (const incoming of incomingProjects) {
+        if (!incoming?.id) continue;
+        const previous = mergedById.get(incoming.id);
+        if (previous) {
+          // Preserve any server-side pending join requests not yet seen by this client
+          const incomingMembers = Array.isArray(incoming.members) ? incoming.members : [];
+          const incomingMemberIds = new Set(incomingMembers.map((m: any) => m.userId));
+          const serverPending = Array.isArray(previous.members)
+            ? previous.members.filter((m: any) => m.status === 'pending' && !incomingMemberIds.has(m.userId))
+            : [];
+          mergedById.set(incoming.id, {
+            ...incoming,
+            ownerUserId: incoming.ownerUserId || previous.ownerUserId,
+            joinCode: incoming.joinCode || previous.joinCode,
+            members: [...incomingMembers, ...serverPending],
+          });
+        } else {
+          mergedById.set(incoming.id, incoming);
+        }
+      }
+
+      const mergedProjects = Array.from(mergedById.values());
+      await writeProjectsToStore(mergedProjects);
       broadcastProjectUpdatedIds(projectIds, updater, clientId);
-      return res.json({ success: true, count, message: 'Projects saved and synchronized' });
+      return res.json({ success: true, count: mergedProjects.length, message: 'Projects saved and synchronized' });
     } catch (err) {
       console.error('Error saving projects to persistent storage:', err);
       return res.status(500).json({ success: false, error: 'Failed to save projects.' });
+    }
+  });
+
+  // DELETE /api/projects/:id - owner deletes a specific project
+  app.delete('/api/projects/:id', async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Please sign in first.' });
+    }
+    try {
+      const projects = await readProjectsFromStore();
+      const target = projects.find((p: any) => p.id === req.params.id);
+      if (!target) {
+        return res.status(404).json({ success: false, error: 'Project not found.' });
+      }
+      if (target.ownerUserId && target.ownerUserId !== authUser.id) {
+        return res.status(403).json({ success: false, error: 'Only the project owner can delete this project.' });
+      }
+      const remaining = projects.filter((p: any) => p.id !== req.params.id);
+      await writeProjectsToStore(remaining);
+      broadcastProjectUpdatedIds([req.params.id], { name: authUser.name, role: authUser.role });
+      return res.json({ success: true, count: remaining.length });
+    } catch (err) {
+      console.error('Error deleting project:', err);
+      return res.status(500).json({ success: false, error: 'Failed to delete project.' });
     }
   });
 

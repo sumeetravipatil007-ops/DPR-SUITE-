@@ -201,12 +201,20 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
     setIsAddingFloor(true);
   };
 
-  const handleDeleteProject = () => {
+  const handleDeleteProject = async () => {
     if (!currentProject || projects.length <= 1) return;
-    const remainingProjects = projects.filter((project) => project.id !== currentProject.id);
+    const deletedId = currentProject.id;
+    const remainingProjects = projects.filter((project) => project.id !== deletedId);
     onSaveProjects(remainingProjects);
     onSelectActiveProject(remainingProjects[0].id);
     setIsDeleteProjectConfirmOpen(false);
+    const stored = getStoredAuth();
+    if (stored?.token) {
+      fetch(`/api/projects/${deletedId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${stored.token}` },
+      }).catch(() => {});
+    }
   };
 
   // Handle Delete Floor

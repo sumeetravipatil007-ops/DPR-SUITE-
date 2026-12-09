@@ -275,13 +275,14 @@ export default function App() {
     setCurrentUser(user);
     setIsLoginModalOpen(false);
     // After login, restore the project active on this device when it still exists.
-    // Otherwise open the first shared project from the server.
+    // Otherwise open the first enrolled/owned project from the server.
     hasLocalProjectChanges.current = false;
     fetchProjectsFromServer().then((serverProjects) => {
       if (serverProjects && serverProjects.length > 0) {
         const normalized = normalizeProjectDrawings(serverProjects);
         saveProjects(normalized);
         setProjects(normalized);
+        setIsWorkspaceSetupOpen(false);
 
         const cachedActiveId = localStorage.getItem('dpr_cad_active_project_id') || '';
         const resolvedProject = normalized.find((project) => project.id === cachedActiveId) || normalized[0];
@@ -294,10 +295,13 @@ export default function App() {
           const floors = getWorkAreaFloors(resolvedProject, activeWorkArea);
           const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${resolvedId}_${activeWorkArea}`);
           setActiveFloorId(floors.find((floor) => floor.id === savedFloorId)?.id || floors[0]?.id || '');
-        } else {
-          setIsWorkspaceSetupOpen(true);
         }
       } else {
+        setProjects([]);
+        setActiveProjectId('');
+        setActiveFloorId('');
+        localStorage.removeItem('dpr_cad_construction_projects_v2');
+        localStorage.removeItem('dpr_cad_active_project_id');
         setWorkspaceSetupMode('create');
         setIsWorkspaceSetupOpen(true);
       }
@@ -344,12 +348,13 @@ export default function App() {
     };
 
     const normalized = normalizeProjectDrawings([newProject]);
-    setProjects(normalized);
+    const updatedProjects = [...normalized, ...projects.filter((project) => project.id !== projectId)];
+    setProjects(updatedProjects);
     setActiveProjectId(projectId);
     storeActiveProjectId(projectId);
     setIsWorkspaceSetupOpen(false);
-    saveProjects(normalized);
-    await syncProjectsToServer(normalized, { name: currentUser.name, role: currentUser.role }, liveClientIdRef.current);
+    saveProjects(updatedProjects);
+    await syncProjectsToServer(updatedProjects, { name: currentUser.name, role: currentUser.role }, liveClientIdRef.current);
   };
 
   const handleJoinWorkspaceProject = async (code: string): Promise<string | null> => {
@@ -392,6 +397,12 @@ export default function App() {
   const handleLogout = () => {
     clearStoredAuth();
     setCurrentUser(null);
+    setProjects([]);
+    setActiveProjectId('');
+    setActiveFloorId('');
+    setIsWorkspaceSetupOpen(false);
+    localStorage.removeItem('dpr_cad_construction_projects_v2');
+    localStorage.removeItem('dpr_cad_active_project_id');
     setIsLoginModalOpen(true);
   };
 
@@ -450,6 +461,7 @@ export default function App() {
             }
             const normalized = normalizeProjectDrawings(accessibleProjects);
             saveProjects(normalized);
+            setIsWorkspaceSetupOpen(false);
             setProjects((currentProjects) => {
               const merged = [...currentProjects];
               normalized.forEach((nextProject) => {
@@ -461,6 +473,12 @@ export default function App() {
                 project.ownerUserId === currentUser?.id
                 || project.members?.some((member) => member.userId === currentUser?.id && member.status === 'approved')
               );
+            });
+            setActiveProjectId((prevId) => {
+              if (prevId && normalized.some((project) => project.id === prevId)) return prevId;
+              const nextId = normalized[0]?.id || '';
+              if (nextId) storeActiveProjectId(nextId);
+              return nextId;
             });
             const updaterName = data.updater?.name || 'A site engineer';
             const hasPendingRequest = accessibleProjects.some((project) =>
@@ -514,6 +532,7 @@ export default function App() {
   // Load Initial Projects — Server is always the source of truth.
   // Local storage is only a cache / offline fallback.
   useEffect(() => {
+    if (!getStoredAuth()?.token) return;
     // Step 2: Fetch from server — this is ALWAYS authoritative.
     // Never block this with hasLocalProjectChanges.
     fetchProjectsFromServer().then((serverProjects) => {
@@ -567,14 +586,26 @@ export default function App() {
             setIsWorkspaceSetupOpen(true);
             return currentProjects;
           }
+          setIsWorkspaceSetupOpen(false);
           const merged = [...currentProjects];
           accessible.forEach((nextProject) => {
             const index = merged.findIndex((project) => project.id === nextProject.id);
             if (index >= 0) merged[index] = nextProject;
             else merged.push(nextProject);
           });
-          return merged;
+          return merged.filter((project) =>
+            project.ownerUserId === currentUser.id
+            || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
+          );
         });
+        if (accessible.length > 0) {
+          setActiveProjectId((prevId) => {
+            if (prevId && accessible.some((project) => project.id === prevId)) return prevId;
+            const nextId = accessible[0]?.id || '';
+            if (nextId) storeActiveProjectId(nextId);
+            return nextId;
+          });
+        }
       });
     }, 5000);
 
@@ -1537,6 +1568,21 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {currentProject.ownerUserId === currentUser?.id &&
+            (currentProject.members?.filter((m) => m.status === 'pending').length || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveView('projects')}
+                title="Review pending project join requests"
+                className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 animate-pulse"
+              >
+                <Bell className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {currentProject.members!.filter((m) => m.status === 'pending').length} Join Request
+                  {currentProject.members!.filter((m) => m.status === 'pending').length > 1 ? 's' : ''}
+                </span>
+              </button>
+            )}
           <button
             type="button"
             onClick={() => {
