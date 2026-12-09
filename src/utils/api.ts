@@ -1,6 +1,15 @@
 import { Project } from '../types/project';
 import { getStoredProjects, normalizeProjectDrawings, saveProjects as saveToLocalStorage, serializeProjects } from './storage';
 
+async function readApiJson(res: Response): Promise<any> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Server returned HTTP ${res.status}. Refresh and retry.`);
+  }
+}
+
 export async function fetchProjectsFromServer(): Promise<Project[] | null> {
   try {
     const storedAuth = localStorage.getItem('dpr_auth_session');
@@ -12,7 +21,7 @@ export async function fetchProjectsFromServer(): Promise<Project[] | null> {
 
     const res = await fetch('/api/projects', authorization ? { headers: { Authorization: authorization } } : undefined);
     if (!res.ok) return null;
-    const json = await res.json();
+    const json = await readApiJson(res);
     if (json.success && Array.isArray(json.data) && json.data.length > 0) {
       return normalizeProjectDrawings(json.data as Project[]);
     }
@@ -44,7 +53,7 @@ export async function syncProjectsToServer(
       headers,
       body: serializedProjects,
     });
-    const result = await res.json() as { success?: boolean; error?: string };
+    const result = await readApiJson(res) as { success?: boolean; error?: string };
     if (!res.ok || result.success !== true) {
       console.error('Could not sync projects to backend:', result.error || `HTTP ${res.status}`);
       return false;

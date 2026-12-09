@@ -32,6 +32,19 @@ export function clearStoredAuth(): void {
   }
 }
 
+async function readJsonResponse(res: Response): Promise<any> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(
+      res.ok
+        ? 'The server returned an unexpected response.'
+        : `Server returned HTTP ${res.status}. Please retry or refresh the page.`
+    );
+  }
+}
+
 export async function loginUser(username: string, password: string): Promise<AuthResponse> {
   try {
     const res = await fetch('/api/auth/login', {
@@ -39,7 +52,7 @@ export async function loginUser(username: string, password: string): Promise<Aut
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     if (data.success && data.user && data.token) {
       saveStoredAuth(data.user, data.token);
     }
@@ -66,7 +79,7 @@ export async function registerUser(input: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     });
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     if (data.success && data.user && data.token) {
       saveStoredAuth(data.user, data.token);
     }
@@ -89,15 +102,16 @@ export async function verifyCurrentSession(): Promise<User | null> {
       clearStoredAuth();
       return null;
     }
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     if (data.success && data.user) {
       // Refresh stored user data
       saveStoredAuth(data.user, stored.token);
       return data.user;
     }
   } catch (err) {
-    console.warn('Session verification error, using cached session:', err);
-    return stored.user; // fallback to cached user if offline
+    console.warn('Session verification error:', err);
+    clearStoredAuth();
+    return null;
   }
   return null;
 }
@@ -106,7 +120,7 @@ export async function fetchTeamEngineers(): Promise<User[]> {
   try {
     const res = await fetch('/api/auth/users');
     if (!res.ok) return [];
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     if (data.success && Array.isArray(data.users)) {
       return data.users;
     }
