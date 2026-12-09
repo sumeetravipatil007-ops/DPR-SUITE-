@@ -570,48 +570,6 @@ export default function App() {
     });
   }, []);
 
-  // Periodically refresh project membership so pending join requests appear even after SSE reconnects.
-  useEffect(() => {
-    if (!currentUser) return;
-
-    const refreshTimer = window.setInterval(() => {
-      fetchProjectsFromServer().then((serverProjects) => {
-        if (!serverProjects) return;
-        const accessible = serverProjects.filter((project) =>
-          project.ownerUserId === currentUser.id
-          || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
-        );
-        setProjects((currentProjects) => {
-          if (accessible.length === 0) {
-            setIsWorkspaceSetupOpen(true);
-            return currentProjects;
-          }
-          setIsWorkspaceSetupOpen(false);
-          const merged = [...currentProjects];
-          accessible.forEach((nextProject) => {
-            const index = merged.findIndex((project) => project.id === nextProject.id);
-            if (index >= 0) merged[index] = nextProject;
-            else merged.push(nextProject);
-          });
-          return merged.filter((project) =>
-            project.ownerUserId === currentUser.id
-            || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
-          );
-        });
-        if (accessible.length > 0) {
-          setActiveProjectId((prevId) => {
-            if (prevId && accessible.some((project) => project.id === prevId)) return prevId;
-            const nextId = accessible[0]?.id || '';
-            if (nextId) storeActiveProjectId(nextId);
-            return nextId;
-          });
-        }
-      });
-    }, 5000);
-
-    return () => window.clearInterval(refreshTimer);
-  }, [currentUser]);
-
   // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = (updated: Project[]) => {
     hasLocalProjectChanges.current = true;
