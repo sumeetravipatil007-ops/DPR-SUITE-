@@ -707,7 +707,11 @@ async function startServer() {
 
       const mergedProjects = Array.from(mergedById.values());
       await writeProjectsToStore(mergedProjects);
-      broadcastProjectUpdatedIds(projectIds, updater, clientId);
+      broadcastProjectUpdated(
+        mergedProjects.filter((project) => projectIds.includes(project.id)),
+        updater,
+        clientId
+      );
       return res.json({ success: true, count: mergedProjects.length, message: 'Projects saved and synchronized' });
     } catch (err) {
       console.error('Error saving projects to persistent storage:', err);

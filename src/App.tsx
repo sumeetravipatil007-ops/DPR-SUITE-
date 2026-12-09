@@ -570,6 +570,61 @@ export default function App() {
     });
   }, []);
 
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const reconcileProjects = () => {
+      fetchProjectsFromServer().then((serverProjects) => {
+        if (!serverProjects) return;
+
+        const accessible = serverProjects.filter((project) =>
+          project.ownerUserId === currentUser.id
+          || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
+        );
+
+        setProjects((currentProjects) => {
+          if (accessible.length === 0) {
+            setActiveProjectId('');
+            setIsWorkspaceSetupOpen(true);
+            return [];
+          }
+
+          setIsWorkspaceSetupOpen(false);
+          const merged = [...currentProjects];
+          accessible.forEach((nextProject) => {
+            const index = merged.findIndex((project) => project.id === nextProject.id);
+            if (index >= 0) merged[index] = nextProject;
+            else merged.push(nextProject);
+          });
+          return merged.filter((project) =>
+            project.ownerUserId === currentUser.id
+            || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
+          );
+        });
+
+        setActiveProjectId((previousId) => {
+          if (previousId && accessible.some((project) => project.id === previousId)) return previousId;
+          const nextId = accessible[0]?.id || '';
+          if (nextId) storeActiveProjectId(nextId);
+          return nextId;
+        });
+        saveProjects(accessible);
+      });
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') reconcileProjects();
+    };
+
+    window.addEventListener('focus', reconcileProjects);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.removeEventListener('focus', reconcileProjects);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [currentUser]);
+
   // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = (updated: Project[]) => {
     hasLocalProjectChanges.current = true;
