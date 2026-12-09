@@ -265,6 +265,15 @@ export interface Floor {
   createdAt: string;
 }
 
+export interface ProjectMember {
+  userId: string;
+  name: string;
+  username: string;
+  role: string;
+  status: 'approved' | 'pending';
+  joinedAt: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -289,6 +298,9 @@ export interface Project {
   materialReceipts?: MaterialReceipt[];
   materialUsageRates?: MaterialUsageRate[];
   siteMachinery?: SiteMachinery[];
+  joinCode?: string;
+  ownerUserId?: string;
+  members?: ProjectMember[];
   createdAt: string;
   updatedAt: string;
 }

@@ -5,6 +5,8 @@ import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
+import { Readable } from 'node:stream';
+import { createGzip, constants as zlibConstants } from 'node:zlib';
 import { fileURLToPath } from 'url';
 import DxfParser from 'dxf-parser';
 import {
@@ -122,93 +124,25 @@ function verifyToken(token: string): any | null {
   }
 }
 
-// Initial seed engineers matching contractor organization
-const DEFAULT_SEED_USERS = [
-  {
-    id: 'usr_pm',
-    username: 'sumeet.patil',
-    name: 'SUMEET PATIL',
-    role: 'Project Manager',
-    department: 'Site Operations & Project Management',
-    radioChannel: 'Radio Ch-2 (Site Ops)',
-    phone: '+91 98230 12345',
-    email: 'sumeet@patilconstruction.com',
-    avatarColor: 'cyan',
-    salt: 'salt_sumeet_2026',
-    passwordHash: hashPassword('patil123', 'salt_sumeet_2026'),
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr_pc',
-    username: 'rajesh.verma',
-    name: 'Er. Rajesh Verma',
-    role: 'Project Coordinator',
-    department: 'Contractor PMO & Client Coordination',
-    radioChannel: 'Radio Ch-1 (HQ Ops)',
-    phone: '+91 98221 54321',
-    email: 'rajesh.verma@patilconstruction.com',
-    avatarColor: 'amber',
-    salt: 'salt_rajesh_2026',
-    passwordHash: hashPassword('verma123', 'salt_rajesh_2026'),
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr_se_fin',
-    username: 'amit.saxena',
-    name: 'Er. Amit K. Saxena',
-    role: 'Senior Engineer (Finishes & Quality)',
-    department: 'Architectural & Finishes',
-    radioChannel: 'Radio Ch-4 (Finishes)',
-    phone: '+91 98213 67890',
-    email: 'amit.saxena@patilconstruction.com',
-    avatarColor: 'emerald',
-    salt: 'salt_amit_2026',
-    passwordHash: hashPassword('saxena123', 'salt_amit_2026'),
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr_se_rcc',
-    username: 'vikram.joshi',
-    name: 'Er. Vikram Joshi',
-    role: 'Senior Engineer (RCC & Structures)',
-    department: 'RCC & Structural Works',
-    radioChannel: 'Radio Ch-3 (RCC QA)',
-    phone: '+91 98234 78901',
-    email: 'vikram.joshi@patilconstruction.com',
-    avatarColor: 'violet',
-    salt: 'salt_vikram_2026',
-    passwordHash: hashPassword('joshi123', 'salt_vikram_2026'),
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr_site_eng',
-    username: 'suresh.reddy',
-    name: 'Er. Suresh Reddy',
-    role: 'Site Engineer',
-    department: 'Site Execution & Snagging',
-    radioChannel: 'Radio Ch-5 (Field)',
-    phone: '+91 98245 89012',
-    email: 'suresh.reddy@patilconstruction.com',
-    avatarColor: 'rose',
-    salt: 'salt_suresh_2026',
-    passwordHash: hashPassword('reddy123', 'salt_suresh_2026'),
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr_jr_eng',
-    username: 'ramesh.patel',
-    name: 'Er. Ramesh Patel',
-    role: 'Junior Site Engineer',
-    department: 'Field Verification & Daily Logs',
-    radioChannel: 'Radio Ch-6 (Field)',
-    phone: '+91 98256 90123',
-    email: 'ramesh.patel@patilconstruction.com',
-    avatarColor: 'blue',
-    salt: 'salt_ramesh_2026',
-    passwordHash: hashPassword('patel123', 'salt_ramesh_2026'),
-    createdAt: new Date().toISOString(),
-  },
-];
+function getAuthenticatedUser(req: Request): any | null {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ')
+    ? authHeader.slice(7)
+    : (req.query.token as string | undefined);
+  return token ? verifyToken(token) : null;
+}
+
+function generateJoinCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let index = 0; index < 6; index++) {
+    code += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return code;
+}
+
+// No demo accounts are seeded. Accounts are created through registration.
+const DEFAULT_SEED_USERS: any[] = [];
 
 // Helper to read users from disk
 function readUsersFromDisk(): any[] {
@@ -539,21 +473,171 @@ async function startServer() {
     });
   });
 
-  // GET /api/projects - list all projects
+  // POST /api/projects/join - request access to a project with a 6-character code
+  app.post('/api/projects/join', async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Please sign in first.' });
+    }
+
+    const code = String(req.body?.code || '').trim().toUpperCase();
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'Project code is required.' });
+    }
+
+    try {
+      const projects = await readProjectsFromStore();
+      const project = projects.find((item: any) => String(item.joinCode || '').toUpperCase() === code);
+      if (!project) {
+        return res.status(404).json({ success: false, error: 'No project was found for this code.' });
+      }
+
+      const members = Array.isArray(project.members) ? project.members : [];
+      const existing = members.find((member: any) => member.userId === authUser.id);
+      if (existing?.status === 'approved') {
+        return res.json({ success: true, status: 'approved', project });
+      }
+      if (existing?.status === 'pending') {
+        return res.json({ success: true, status: 'pending', project });
+      }
+
+      let users: any[] = [];
+      try {
+        users = await readUsersFromStore();
+      } catch {}
+      const profile = users.find((user: any) => user.id === authUser.id);
+
+      project.members = [...members, {
+        userId: authUser.id,
+        name: profile?.name || authUser.name,
+        username: profile?.username || authUser.username,
+        role: 'Pending Approval',
+        status: 'pending',
+        joinedAt: new Date().toISOString(),
+      }];
+
+      await writeProjectsToStore(projects);
+      broadcastProjectUpdatedIds([project.id], { name: profile?.name || authUser.name, role: profile?.role || 'Engineer' });
+      return res.json({ success: true, status: 'pending', project });
+    } catch (err) {
+      console.error('Error joining project:', err);
+      return res.status(500).json({ success: false, error: 'Could not submit the project join request.' });
+    }
+  });
+
+  // POST /api/projects/:id/members/:userId/approval - owner approves or rejects a subordinate
+  app.post('/api/projects/:id/members/:userId/approval', async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ success: false, error: 'Please sign in first.' });
+    }
+
+    const { status, role } = req.body;
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ success: false, error: 'Status must be approved or rejected.' });
+    }
+
+    try {
+      const projects = await readProjectsFromStore();
+      const project = projects.find((item: any) => item.id === req.params.id);
+      if (!project) {
+        return res.status(404).json({ success: false, error: 'Project not found.' });
+      }
+      if (project.ownerUserId !== authUser.id) {
+        return res.status(403).json({ success: false, error: 'Only the project owner can approve team members.' });
+      }
+
+      const members = Array.isArray(project.members) ? project.members : [];
+      const member = members.find((item: any) => item.userId === req.params.userId);
+      if (!member) {
+        return res.status(404).json({ success: false, error: 'Team member request not found.' });
+      }
+
+      if (status === 'rejected') {
+        project.members = members.filter((item: any) => item.userId !== req.params.userId);
+      } else {
+        member.status = 'approved';
+        member.role = String(role || 'Site Engineer').trim();
+      }
+
+      await writeProjectsToStore(projects);
+      broadcastProjectUpdatedIds([project.id], { name: authUser.name, role: authUser.role });
+      return res.json({ success: true, project });
+    } catch (err) {
+      console.error('Error updating project member:', err);
+      return res.status(500).json({ success: false, error: 'Could not update the team member.' });
+    }
+  });
+
+  // GET /api/projects - list only projects accessible to the signed-in user
   app.get('/api/projects', async (req: Request, res: Response) => {
     try {
       if (isDatabaseStorageEnabled()) {
         const storedProjects = await readStoredJsonText('projects');
         if (storedProjects) {
+          const authUser = getAuthenticatedUser(req);
+          let allProjects: any[] = [];
+          try {
+            allProjects = JSON.parse(storedProjects.json);
+          } catch {
+            allProjects = [];
+          }
+          const accessible = authUser
+            ? allProjects.filter((project: any) => {
+                if (project.ownerUserId === authUser.id) return true;
+                if (Array.isArray(project.members)) {
+                  return project.members.some((member: any) => member.userId === authUser.id && member.status === 'approved');
+                }
+                return false;
+              })
+            : [];
+          const acceptsGzip = /\bgzip\b/i.test(req.get('accept-encoding') || '');
           res.type('application/json');
-          res.write(`{"success":true,"count":${storedProjects.count ?? 0},"data":`);
-          res.write(storedProjects.json);
-          res.end('}');
+          if (acceptsGzip) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            const json = JSON.stringify(accessible);
+          const prefix = `{"success":true,"count":${accessible.length},"data":`;
+            const chunks = (function* () {
+              yield prefix;
+              for (let offset = 0; offset < json.length; offset += 64 * 1024) {
+                yield json.slice(offset, offset + 64 * 1024);
+              }
+              yield '}';
+            })();
+            const source = Readable.from(chunks);
+            const gzip = createGzip({ level: zlibConstants.Z_BEST_SPEED });
+            source.on('error', (err) => {
+              console.error('Error streaming project data:', err);
+              res.destroy(err);
+            });
+            gzip.on('error', (err) => {
+              console.error('Error compressing project data:', err);
+              res.destroy(err);
+            });
+            source.pipe(gzip).pipe(res);
+          } else {
+            res.write(`{"success":true,"count":${accessible.length},"data":`);
+            res.write(json);
+            res.end('}');
+          }
           return;
         }
       }
       const projects = await readProjectsFromStore();
-      res.json({ success: true, count: projects.length, data: projects });
+      const authUser = getAuthenticatedUser(req);
+      const accessible = authUser
+        ? projects.filter((project: any) => {
+            if (project.ownerUserId === authUser.id) return true;
+            if (Array.isArray(project.members)) {
+              return project.members.some((member: any) =>
+                member.userId === authUser.id && member.status === 'approved'
+              );
+            }
+            return false;
+          })
+        : [];
+      res.json({ success: true, count: accessible.length, data: accessible });
     } catch (err) {
       console.error('Error reading projects from persistent storage:', err);
       res.status(500).json({ success: false, error: 'Failed to load projects.' });

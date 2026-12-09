@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Floor, Project, ProjectWorkScopeKey, ProjectWorkScopeTotals, WorkArea } from '../../types/project';
+import { User } from '../../types/auth';
+import { getStoredAuth } from '../../utils/auth';
 import { parseDxfString } from '../../utils/cadParser';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from '../../utils/sampleDxfDrawings';
 import { getWorkAreaFloors, initializeWorkAreaFloors, setWorkAreaFloors } from '../../utils/workAreaFloors';
@@ -23,6 +25,7 @@ interface ProjectsManagerViewProps {
   onSelectActiveProject: (projectId: string) => void;
   onSaveProjects: (projects: Project[]) => void;
   onNavigateToCad: (floorId?: string) => void;
+  currentUser?: User | null;
 }
 
 const WORK_AREA_LABELS: Record<WorkArea, string> = {
@@ -57,6 +60,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   onSelectActiveProject,
   onSaveProjects,
   onNavigateToCad,
+  currentUser,
 }) => {
   const currentProject = projects.find((p) => p.id === activeProjectId) || projects[0];
 
@@ -95,6 +99,7 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
   const [npCode, setNpCode] = useState('');
   const [npLocation, setNpLocation] = useState('');
   const [npClient, setNpClient] = useState('');
+  const [memberRoles, setMemberRoles] = useState<Record<string, string>>({});
 
   const currentWorkAreaFloors = currentProject ? getWorkAreaFloors(currentProject, activeWorkArea) : [];
   const orderedFloors = currentWorkAreaFloors.slice().sort((a, b) => a.levelNumber - b.levelNumber);
@@ -328,6 +333,10 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
     e.preventDefault();
     if (!npName.trim()) return;
 
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let joinCode = '';
+    for (let index = 0; index < 6; index++) joinCode += alphabet[Math.floor(Math.random() * alphabet.length)];
+
     const newProj: Project = {
       id: `proj_${Date.now()}`,
       name: npName.trim(),
@@ -341,20 +350,18 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
       targetEndDate: '2027-12-31',
       status: 'Active',
       defaultUnits: 'm',
-      floors: [
-        {
-          id: `flr_g_${Date.now()}`,
-          name: 'Ground Level',
-          levelNumber: 0,
-          height: 3.2,
-          drawingsByWorkArea: {
-            [activeWorkArea]: parseDxfString(SAMPLE_ARCHITECTURAL_DXF, 'Architectural_Plan.dxf', 'm'),
-          },
-          elements: [],
-          createdAt: new Date().toISOString(),
-        },
-      ],
+      floors: [],
       dprRecords: [],
+      joinCode,
+      ownerUserId: currentUser?.id,
+      members: currentUser ? [{
+        userId: currentUser.id,
+        name: currentUser.name,
+        username: currentUser.username,
+        role: 'Project Manager',
+        status: 'approved' as const,
+        joinedAt: new Date().toISOString(),
+      }] : undefined,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -367,6 +374,31 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
     setNpCode('');
     setNpLocation('');
     setNpClient('');
+  };
+
+  const handleMemberApproval = async (userId: string, status: 'approved' | 'rejected') => {
+    const stored = getStoredAuth();
+    if (!stored?.token || !currentProject) return;
+
+    const response = await fetch(`/api/projects/${currentProject.id}/members/${userId}/approval`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${stored.token}`,
+      },
+      body: JSON.stringify({
+        status,
+        role: memberRoles[userId] || 'Site Engineer',
+      }),
+    });
+
+    if (response.ok) {
+      const result = await response.json();
+      if (result.project) {
+        const updated = projects.map((project) => project.id === result.project.id ? result.project : project);
+        onSaveProjects(updated);
+      }
+    }
   };
 
   if (!currentProject) {
@@ -422,6 +454,45 @@ export const ProjectsManagerView: React.FC<ProjectsManagerViewProps> = ({
       </div>
 
       <div className="p-6 space-y-6">
+        {currentProject.ownerUserId === currentUser?.id && (
+          <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">Project team access</p>
+                <p className="mt-1 text-neutral-400">Share this code with approved project staff.</p>
+              </div>
+              <div className="rounded-lg border border-cyan-500/40 bg-neutral-950 px-4 py-2 text-center">
+                <p className="text-[9px] uppercase text-neutral-500">Join code</p>
+                <p className="mt-0.5 font-mono text-lg font-bold tracking-[0.25em] text-cyan-300">{currentProject.joinCode || 'NOT-SET'}</p>
+              </div>
+            </div>
+
+            {currentProject.members?.some((member) => member.status === 'pending') && (
+              <div className="mt-4 space-y-2 border-t border-neutral-800 pt-4">
+                <p className="text-[11px] font-semibold text-amber-300">Access requests waiting for approval</p>
+                {currentProject.members.filter((member) => member.status === 'pending').map((member) => (
+                  <div key={member.userId} className="flex flex-wrap items-center gap-2 rounded-lg border border-neutral-800 bg-neutral-950/70 p-3">
+                    <div className="min-w-32 flex-1">
+                      <p className="font-semibold text-neutral-200">{member.name}</p>
+                      <p className="text-[10px] text-neutral-500">@{member.username}</p>
+                    </div>
+                    <select
+                      value={memberRoles[member.userId] || 'Site Engineer'}
+                      onChange={(event) => setMemberRoles((current) => ({ ...current, [member.userId]: event.target.value }))}
+                      className="rounded border border-neutral-700 bg-neutral-900 px-2 py-2 text-neutral-200"
+                    >
+                      {['Project Coordinator', 'Project Manager', 'Senior Engineer (RCC & Structures)', 'Senior Engineer (Finishes & Quality)', 'Site Engineer', 'Junior Site Engineer', 'Quality QA/QC Engineer', 'Billing & Quantity Surveyor'].map((role) => (
+                        <option key={role} value={role}>{role}</option>
+                      ))}
+                    </select>
+                    <button type="button" onClick={() => handleMemberApproval(member.userId, 'approved')} className="rounded bg-emerald-500 px-3 py-2 font-semibold text-neutral-950">Approve</button>
+                    <button type="button" onClick={() => handleMemberApproval(member.userId, 'rejected')} className="rounded border border-rose-500/40 px-3 py-2 text-rose-300">Reject</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {/* Project Details Card */}
         <div className="p-5 bg-neutral-900 border border-neutral-800 rounded-lg space-y-4">
           <div className="flex items-center justify-between">

@@ -30,7 +30,7 @@ import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from './utils/sampleD
 import { calculateElementQuantity } from './utils/quantityCalculator';
 import { getBoqScopeTotals, getLoggedWallEntityIdsByActivity } from './utils/dprMetrics';
 import { getWorkAreaFloors, setWorkAreaFloors } from './utils/workAreaFloors';
-import { buildSpatialIndex } from './utils/cadGeometry';
+import { buildSpatialIndex, ensureDrawingSpatialIndex } from './utils/cadGeometry';
 import { getUnexpiredWipMarkers, WIP_MARKER_TTL_MS } from './utils/wipMarkers';
 
 import { Sidebar, type AppView, type WorkArea } from './components/layout/Sidebar';
@@ -56,6 +56,7 @@ import { User } from './types/auth';
 import { getStoredAuth, clearStoredAuth, verifyCurrentSession } from './utils/auth';
 import { LoginModal } from './components/auth/LoginModal';
 import { UserProfileWidget } from './components/auth/UserProfileWidget';
+import { WorkspaceSetupModal } from './components/projects/WorkspaceSetupModal';
 
 import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2, LayoutDashboard, FileSpreadsheet } from 'lucide-react';
 
@@ -255,11 +256,16 @@ export default function App() {
   // User Authentication & Multi-Engineer State
   const [currentUser, setCurrentUser] = useState<User | null>(() => getStoredAuth()?.user || null);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(() => !getStoredAuth()?.user);
+  const [isWorkspaceSetupOpen, setIsWorkspaceSetupOpen] = useState(false);
 
   useEffect(() => {
     verifyCurrentSession().then((user) => {
       if (user) {
         setCurrentUser(user);
+        setIsLoginModalOpen(false);
+      } else {
+        setCurrentUser(null);
+        setIsLoginModalOpen(true);
       }
     });
   }, []);
@@ -267,24 +273,118 @@ export default function App() {
   const handleLoginSuccess = (user: User) => {
     setCurrentUser(user);
     setIsLoginModalOpen(false);
-    // After login: always load authoritative project list from server
-    // so a new device immediately shows the same projects as everyone else.
+    // After login, restore the project active on this device when it still exists.
+    // Otherwise open the first shared project from the server.
     hasLocalProjectChanges.current = false;
     fetchProjectsFromServer().then((serverProjects) => {
       if (serverProjects && serverProjects.length > 0) {
         const normalized = normalizeProjectDrawings(serverProjects);
         saveProjects(normalized);
         setProjects(normalized);
-        const firstId = normalized[0]?.id || '';
-        setActiveProjectId(firstId);
-        storeActiveProjectId(firstId);
-        const firstProj = normalized[0];
-        if (firstProj) {
-          const floors = getWorkAreaFloors(firstProj, activeWorkArea);
-          setActiveFloorId(floors[0]?.id || '');
+
+        const cachedActiveId = localStorage.getItem('dpr_cad_active_project_id') || '';
+        const resolvedProject = normalized.find((project) => project.id === cachedActiveId) || normalized[0];
+        const resolvedId = resolvedProject?.id || '';
+
+        setActiveProjectId(resolvedId);
+        storeActiveProjectId(resolvedId);
+
+        if (resolvedProject) {
+          const floors = getWorkAreaFloors(resolvedProject, activeWorkArea);
+          const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${resolvedId}_${activeWorkArea}`);
+          setActiveFloorId(floors.find((floor) => floor.id === savedFloorId)?.id || floors[0]?.id || '');
+        } else {
+          setIsWorkspaceSetupOpen(true);
         }
+      } else {
+        setIsWorkspaceSetupOpen(true);
       }
     });
+  };
+
+  const handleCreateWorkspaceProject = async (name: string, location: string, client: string) => {
+    if (!currentUser) return;
+
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let joinCode = '';
+    for (let index = 0; index < 6; index++) {
+      joinCode += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+
+    const projectId = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const newProject: Project = {
+      id: projectId,
+      name,
+      code: `DPR-${joinCode}`,
+      location: location || 'Project location to be updated',
+      client: client || 'Client to be updated',
+      contractor: 'Main Contractor',
+      siteEngineer: currentUser.name,
+      projectManager: currentUser.name,
+      startDate: new Date().toISOString().split('T')[0],
+      targetEndDate: new Date().toISOString().split('T')[0],
+      status: 'Active',
+      defaultUnits: 'm',
+      floors: [],
+      dprRecords: [],
+      joinCode,
+      ownerUserId: currentUser.id,
+      members: [{
+        userId: currentUser.id,
+        name: currentUser.name,
+        username: currentUser.username,
+        role: 'Project Manager',
+        status: 'approved',
+        joinedAt: new Date().toISOString(),
+      }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const normalized = normalizeProjectDrawings([newProject]);
+    setProjects(normalized);
+    setActiveProjectId(projectId);
+    storeActiveProjectId(projectId);
+    setIsWorkspaceSetupOpen(false);
+    saveProjects(normalized);
+    await syncProjectsToServer(normalized, { name: currentUser.name, role: currentUser.role }, liveClientIdRef.current);
+  };
+
+  const handleJoinWorkspaceProject = async (code: string): Promise<string | null> => {
+    const stored = getStoredAuth();
+    if (!stored?.token) return 'Please sign in again.';
+
+    try {
+      const response = await fetch('/api/projects/join', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${stored.token}`,
+        },
+        body: JSON.stringify({ code }),
+      });
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        return result.error || 'Could not join this project.';
+      }
+
+      if (result.status === 'pending') {
+        return 'Request sent. The project owner will approve your access and assign your position.';
+      }
+
+      const joinedProject = normalizeProjectDrawings([result.project])[0];
+      setProjects((current) => {
+        const others = current.filter((project) => project.id !== joinedProject.id);
+        return [joinedProject, ...others];
+      });
+      setActiveProjectId(joinedProject.id);
+      storeActiveProjectId(joinedProject.id);
+      setIsWorkspaceSetupOpen(false);
+      return null;
+    } catch {
+      return 'The join request could not be sent. Check the network connection.';
+    }
   };
 
   const handleLogout = () => {
@@ -334,7 +434,19 @@ export default function App() {
         try {
           const data = JSON.parse(e.data);
           const applyProjects = (nextProjects: Project[]) => {
-            const normalized = normalizeProjectDrawings(nextProjects);
+            const accessibleProjects = currentUser
+              ? nextProjects.filter((project) =>
+                  project.ownerUserId === currentUser.id
+                  || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
+                )
+              : [];
+            if (accessibleProjects.length === 0) {
+              setProjects([]);
+              setActiveProjectId('');
+              setIsWorkspaceSetupOpen(true);
+              return;
+            }
+            const normalized = normalizeProjectDrawings(accessibleProjects);
             saveProjects(normalized);
             setProjects(normalized);
             const updaterName = data.updater?.name || 'A site engineer';
@@ -383,33 +495,6 @@ export default function App() {
   // Load Initial Projects — Server is always the source of truth.
   // Local storage is only a cache / offline fallback.
   useEffect(() => {
-    // Step 1: Show cached local data immediately so the UI is not blank.
-    // But only use it as a placeholder — do NOT push it to the server.
-    const cachedProjects = (() => {
-      try {
-        const raw = localStorage.getItem('dpr_cad_construction_projects_v2');
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed) || parsed.length === 0) return null;
-        return normalizeProjectDrawings(parsed as Project[]);
-      } catch { return null; }
-    })();
-
-    if (cachedProjects && cachedProjects.length > 0) {
-      setProjects(cachedProjects);
-      const cachedActiveId = localStorage.getItem('dpr_cad_active_project_id') || cachedProjects[0]?.id || '';
-      setActiveProjectId(cachedActiveId);
-      const cachedProj = cachedProjects.find((p) => p.id === cachedActiveId) || cachedProjects[0];
-      if (cachedProj) {
-        const floors = getWorkAreaFloors(cachedProj, activeWorkArea);
-        if (floors.length > 0) {
-          const savedFloorId = sessionStorage.getItem(`dpr_active_floor_${cachedProj.id}_${activeWorkArea}`);
-          const savedFloor = floors.find((floor) => floor.id === savedFloorId);
-          setActiveFloorId(savedFloor?.id || floors[0].id);
-        }
-      }
-    }
-
     // Step 2: Fetch from server — this is ALWAYS authoritative.
     // Never block this with hasLocalProjectChanges.
     fetchProjectsFromServer().then((serverProjects) => {
@@ -432,13 +517,14 @@ export default function App() {
         });
         // Server sync is fresh — reset the local-changes guard so SSE updates are accepted
         hasLocalProjectChanges.current = false;
-      } else if (!cachedProjects || cachedProjects.length === 0) {
-        // Server AND local are both empty → very first ever run on a fresh install.
-        // Create the seed project locally and push it to the server once.
-        const initial = getStoredProjects(); // creates + saves seed locally
-        setProjects(initial);
-        setActiveProjectId(initial[0]?.id || '');
-        syncProjectsToServer(initial);
+      } else {
+        // A signed-in user with no accessible project must set up or join a workspace.
+        // Never reuse stale project state from another browser or account.
+        setProjects([]);
+        setActiveProjectId('');
+        localStorage.removeItem('dpr_cad_construction_projects_v2');
+        localStorage.removeItem('dpr_cad_active_project_id');
+        setIsWorkspaceSetupOpen(true);
       }
       // If server is empty but we have local projects, do NOT push local to server.
       // The server being empty on a new device means we simply wait for the engineer
@@ -508,7 +594,11 @@ export default function App() {
   }, [unexpiredProjectWipMarkers, activeFloor]);
 
   // CAD Drawing on active floor
-  const activeDrawing = activeFloor?.drawingsByWorkArea?.[activeWorkArea] || null;
+  const rawActiveDrawing = activeFloor?.drawingsByWorkArea?.[activeWorkArea] || null;
+  const activeDrawing = useMemo(
+    () => rawActiveDrawing ? ensureDrawingSpatialIndex(rawActiveDrawing) : null,
+    [rawActiveDrawing]
+  );
   const completedActivityByElement = new Map<string, ConstructionActivityType[]>();
   activeWorkAreaRecords
     .filter((record) => record.floorId === activeFloor?.id && record.status === 'Completed')
@@ -1286,11 +1376,31 @@ export default function App() {
     setActiveView('cad');
   };
 
+  if (isLoginModalOpen && !currentUser) {
+    return (
+      <LoginModal
+        isOpen
+        onSuccess={handleLoginSuccess}
+        canClose={false}
+      />
+    );
+  }
+
   if (!currentProject) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-neutral-950 text-neutral-300">
-        Loading DPR Construction CAD Suite...
-      </div>
+      <>
+        <WorkspaceSetupModal
+          isOpen={isWorkspaceSetupOpen}
+          onCreateProject={handleCreateWorkspaceProject}
+          onJoinProject={handleJoinWorkspaceProject}
+        />
+        <div className="h-[100dvh] w-screen flex items-center justify-center bg-neutral-950 text-neutral-300 px-6 text-center">
+        <div className="flex flex-col items-center gap-3">
+          <span className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+          <span className="text-xs font-medium">Loading project workspace...</span>
+          </div>
+        </div>
+      </>
     );
   }
 
@@ -1734,6 +1844,7 @@ export default function App() {
               activeWorkArea={activeWorkArea}
               onSelectActiveProject={handleSelectActiveProject}
               onSaveProjects={updateProjectsState}
+              currentUser={currentUser}
               onNavigateToCad={(flrId) => {
                 if (flrId) setActiveFloorId(flrId);
                 setActiveView('cad');

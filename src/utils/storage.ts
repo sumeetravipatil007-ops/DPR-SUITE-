@@ -1,6 +1,5 @@
 import { DPRRecord, Floor, Project, WorkArea } from '../types/project';
 import { computeModelBounds, parseDxfString } from './cadParser';
-import { ensureDrawingSpatialIndex } from './cadGeometry';
 import { suggestLayerColor } from './dxfColors';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from './sampleDxfDrawings';
 import { initializeWorkAreaFloors, WORK_AREAS } from './workAreaFloors';
@@ -19,7 +18,7 @@ export function normalizeProjectDrawings(projects: Project[]): Project[] {
           || (workArea === 'finishing' ? legacyDrawing : undefined);
         const drawingsByWorkArea = drawing ? { [workArea]: drawing } : {};
         if (drawing) {
-          const enrichedDrawing = ensureDrawingSpatialIndex(drawing);
+          const enrichedDrawing = { ...drawing };
           if (!enrichedDrawing.modelBounds) {
             enrichedDrawing.modelBounds = computeModelBounds(enrichedDrawing.entities, enrichedDrawing.bounds);
           }
@@ -53,60 +52,76 @@ export function normalizeProjectDrawings(projects: Project[]): Project[] {
   });
 }
 
+
+
 export function getStoredProjects(): Project[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
+
     if (!raw) {
-      const initial = createSeedProject();
-      const normalized = normalizeProjectDrawings([initial]);
-      saveProjects(normalized);
-      return normalized;
+      return normalizeProjectDrawings([createSeedProject()]);
     }
+
     const parsed = JSON.parse(raw);
+
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      const initial = createSeedProject();
-      const normalized = normalizeProjectDrawings([initial]);
-      saveProjects(normalized);
-      return normalized;
+      return normalizeProjectDrawings([createSeedProject()]);
     }
 
-    const normalized = normalizeProjectDrawings(parsed as Project[]);
-    saveProjects(normalized);
-    return normalized;
-
-  } catch (err) {
-    console.error('Failed to load projects from storage:', err);
+    return normalizeProjectDrawings(parsed as Project[]);
+  } catch (error) {
+    console.error('Failed to load projects from local storage:', error);
     return normalizeProjectDrawings([createSeedProject()]);
   }
 }
 
 export function serializeProjects(projects: Project[]): string {
   return JSON.stringify(projects, function (key, value) {
-    if (key === 'spatialIndex') return undefined;
-    if (key === 'floors' && this.floorsByWorkArea?.finishing) return undefined;
+    if (
+      key === 'spatialIndex' ||
+      key === 'cadHighlightGeometry' ||
+      key === 'pointMap'
+    ) {
+      return undefined;
+    }
+
     return value;
   });
 }
 
 export function saveProjects(projects: Project[]): string | null {
+  const serialized = serializeProjects(projects);
+
   try {
-    const serialized = serializeProjects(projects);
     localStorage.setItem(STORAGE_KEY, serialized);
     return serialized;
-  } catch (err) {
+  } catch (error) {
+    console.warn(
+      'Browser storage quota exceeded. CAD projects are too large for Local Storage.'
+    );
+
+    localStorage.removeItem(STORAGE_KEY);
+
     try {
-      localStorage.clear();
       const compact = JSON.stringify(projects, function (key, value) {
-        if (key === 'spatialIndex' || key === 'cadHighlightGeometry' || key === 'pointMap') {
+        if (
+          key === 'spatialIndex' ||
+          key === 'cadHighlightGeometry' ||
+          key === 'pointMap'
+        ) {
           return undefined;
         }
         return value;
       });
+
       localStorage.setItem(STORAGE_KEY, compact);
-      console.warn('Storage quota exceeded; saved a compact project snapshot instead.');
+      console.warn('Saved a compact project snapshot.');
       return compact;
-    } catch {
-      console.error('Failed to save projects to storage:', err);
+    } catch (compactError) {
+      console.error(
+        'Failed to save projects to browser storage:',
+        compactError
+      );
       return null;
     }
   }

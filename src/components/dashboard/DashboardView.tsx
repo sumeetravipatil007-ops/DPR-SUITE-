@@ -288,136 +288,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             (r) => r.workArea === 'finishing' || r.activity.includes('Plaster') || r.activity === 'Brickwork' || r.activity === 'Flooring'
           ).length;
 
-          const teamMembers = [
-            {
-              id: 'eng-coord',
-              rank: 1,
-              title: 'Project Coordinator',
-              badgeLabel: 'Level 1 · Corporate PMO',
-              badgeStyle: 'border-amber-700/60 bg-amber-950/60 text-amber-300',
-              icon: Award,
-              iconColor: 'text-amber-400',
-              name: 'Er. Rajesh Verma, M.Tech (Structures)',
-              organization: contractorName,
-              department: 'Contractor PMO & Client Coordination',
-              reportsTo: 'Executive Director / Client PMO',
-              currentWork: 'Overall Project Coordination, Statutory Clearances & Procurement Tracking',
-              workDescription:
-                'Overseeing whole-project contract delivery, statutory building clearances, structural consultant RFI sign-offs, master material procurement schedules (cement, rebar, AAC blocks), and monthly DPR governance.',
-              workTasks: [
-                'Package synchronization between structural RCC framing and architectural masonry / finishing',
-                'Reviewing statutory clearances, structural consultant RFIs, and testing lab certificates',
-                'Approving material procurement requisitions and validating daily/monthly DPR submissions',
-              ],
-              tags: ['Statutory Clearances', 'Procurement Schedule', 'DPR Governance', 'Client Liaison'],
-              assignedFloors: project.floors,
-              activeDprScope: project.dprRecords.length,
-              status: 'Active / Coordinating',
-              statusDot: 'bg-amber-400',
-              contact: {
-                phone: '+91 98201 44521',
-                radio: 'Radio Ch-1 (HQ Ops)',
-                email: 'coordinator.verma@contractor.com',
-              },
-            },
-            {
-              id: 'eng-pm',
-              rank: 2,
-              title: 'Project Manager',
-              badgeLabel: 'Level 2 · Site Operations Head',
+          const teamMembers = (project.members || [])
+            .filter((member) => member.status === 'approved')
+            .map((member, index) => ({
+              id: member.userId,
+              rank: index + 1,
+              title: member.role,
+              specialty: member.role,
+              badgeLabel: `Level ${index + 1} · Project Team`,
               badgeStyle: 'border-cyan-700/60 bg-cyan-950/60 text-cyan-300',
-              icon: Briefcase,
+              icon: member.role === 'Project Manager' ? Briefcase : UserCheck,
               iconColor: 'text-cyan-400',
-              name: project.projectManager || 'Er. Sandeep Nambiar, PMP',
+              name: member.name,
               organization: contractorName,
-              department: 'Site Execution & General Contracting',
-              reportsTo: 'Project Coordinator',
-              currentWork: 'Overall Site Execution, Resource Gang Allocation & Milestone Governance',
-              workDescription:
-                'Directing daily on-site contractor operations, specialized labour gangs (masons, bar benders, shuttering gangs, plasterers), managing plant and machinery deployment, and enforcing weekly DPR milestone deadlines.',
-              workTasks: [
-                'Directing on-site workforce and subcontracted gangs across all active construction zones',
-                'Controlling site execution sequence against planned schedule and addressing site bottlenecks',
-                'Conducting daily morning tool-box briefings, QA/QC audits, and verifying DPR progress quantities',
-              ],
-              tags: ['Labor Gang Allocation', 'Milestone Tracking', 'Site Execution', 'QA Audits'],
+              department: member.role,
+              reportsTo: 'Project Owner',
+              currentWork: 'Work assignment pending',
+              workDescription: 'The project owner can assign this engineer work after reviewing the project scope.',
+              workTasks: [],
+              tags: [member.role],
               assignedFloors: project.floors,
-              activeDprScope: project.dprRecords.length,
-              status: 'Active On-Site',
-              statusDot: 'bg-cyan-400',
-              contact: {
-                phone: '+91 98450 88210',
-                radio: 'Radio Ch-2 (Site Ops)',
-                email: 'pm.sandeep@contractor.com',
-              },
-            },
-            {
-              id: 'eng-sr-struct',
-              rank: 3,
-              title: 'Senior Engineer',
-              specialty: 'RCC & Structural Works',
-              badgeLabel: 'Level 3 · Structural Lead',
-              badgeStyle: 'border-emerald-700/60 bg-emerald-950/60 text-emerald-300',
-              icon: HardHat,
-              iconColor: 'text-emerald-400',
-              name: project.siteEngineer || 'Er. Vikram Joshi, Structural PE',
-              organization: contractorName,
-              department: 'Structural Civil Works & Concrete QA/QC',
-              reportsTo: 'Project Manager',
-              currentWork: 'RCC Framing, Beam-Column Reinforcement QA & Concrete Pour Sign-off',
-              workDescription:
-                'Lead structural execution engineer responsible for RCC framework, rebar quality (spacing, lapping, cover blocks), formwork plumb/line-level verification, concrete batch pour supervision, and cube sampling.',
-              workTasks: [
-                'Pre-pour inspection of beam, column, and slab reinforcement before pouring approval',
-                'Checking formwork shuttering stability, prop spacing, alignment, and release agent application',
-                'Supervising on-site concrete pours, slump cone testing, and casting 7-day/28-day cube samples',
-              ],
-              tags: ['RCC Framing', 'Rebar Inspection', 'Formwork Plumb', 'Cube Strength Tests'],
-              assignedFloors: project.floors.filter((_, idx) => idx >= 1).length > 0
-                ? project.floors.filter((_, idx) => idx >= 1)
-                : project.floors,
-              activeDprScope: rccDprCount,
-              status: 'Field Inspection',
+              activeDprScope: project.dprRecords.filter((record) => record.engineerName === member.name).length,
+              status: 'Approved',
               statusDot: 'bg-emerald-400',
               contact: {
-                phone: '+91 97112 33405',
-                radio: 'Radio Ch-3 (RCC QA)',
-                email: 'sr.structural@contractor.com',
+                phone: '',
+                radio: '',
+                email: member.username,
               },
-            },
-            {
-              id: 'eng-sr-finish',
-              rank: 4,
-              title: 'Senior Engineer',
-              specialty: 'Architectural & Finishes',
-              badgeLabel: 'Level 4 · Architectural & Finishes Lead',
-              badgeStyle: 'border-indigo-700/60 bg-indigo-950/60 text-indigo-300',
-              icon: UserCheck,
-              iconColor: 'text-indigo-400',
-              name: 'Er. Amit Sharma, B.E. (Civil)',
-              organization: contractorName,
-              department: 'Architectural Finishes, Masonry & Quantity Takeoffs',
-              reportsTo: 'Project Manager',
-              currentWork: 'Internal Wall Plastering, AAC Blockwork Masonry & CAD Takeoffs',
-              workDescription:
-                'Senior finishing engineer supervising interior wall plastering (12mm/15mm), AAC block masonry, chicken mesh application at RCC-masonry joints, sill-band / lintel casting, and reconciling CAD takeoff measurements with daily DPR logs.',
-              workTasks: [
-                'Supervising internal room wall plastering, surface preparation, bull-marks, and right-angle checks',
-                'AAC block masonry line, level, sill-band casting, and lintel band alignment verification',
-                'Reconciling CAD viewport takeoff dimensions with physical room measurements for DPR logging',
-              ],
-              tags: ['Internal Plaster', 'AAC Blockwork', 'CAD Takeoff Verification', 'Quality Checklists'],
-              assignedFloors: project.floors,
-              activeDprScope: finishesDprCount,
-              status: 'Field Supervised',
-              statusDot: 'bg-indigo-400',
-              contact: {
-                phone: '+91 98190 77312',
-                radio: 'Radio Ch-4 (Finishes)',
-                email: 'sr.finishes@contractor.com',
-              },
-            },
-          ];
+            }));
 
           const filtered = teamMembers.filter((eng) => {
             const matchesLevel = activeHierarchyLevel === 'all' || eng.rank === activeHierarchyLevel;
@@ -446,13 +345,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <p className="text-xs text-neutral-400 mt-1">
                     Contractor: <span className="text-neutral-200 font-semibold">{contractorName}</span>
                     <span className="mx-2 text-neutral-600">·</span>
-                    Active Hierarchy: <span className="text-amber-400 font-medium">Project Coordinator</span>
-                    <span className="text-neutral-500 mx-1">→</span>
-                    <span className="text-cyan-400 font-medium">Project Manager</span>
-                    <span className="text-neutral-500 mx-1">→</span>
-                    <span className="text-emerald-400 font-medium">Senior Engineer</span>
-                    <span className="text-neutral-500 mx-1">→</span>
-                    <span className="text-indigo-400 font-medium">Senior Engineer</span>
+                    Approved Team: <span className="text-cyan-400 font-medium">{teamMembers.length}</span>
                   </p>
                 </div>
 
@@ -477,6 +370,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
 
               {/* Hierarchy Chain Flow Cards */}
+              {teamMembers.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-neutral-800 bg-neutral-950/40 p-8 text-center">
+                  <p className="font-medium text-neutral-300">No approved team members yet</p>
+                  <p className="mt-1 text-[11px] text-neutral-500">Share the project join code. Approved members will appear here.</p>
+                </div>
+              ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {teamMembers.map((member, index) => {
                   const Icon = member.icon;
@@ -523,6 +422,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   );
                 })}
               </div>
+              )}
 
               {/* Filter and Search Bar */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
@@ -539,50 +439,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   >
                     All Hierarchy ({teamMembers.length})
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveHierarchyLevel(1)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                      activeHierarchyLevel === 1
-                        ? 'bg-amber-950 border-amber-700 text-amber-300'
-                        : 'bg-neutral-800/60 border-neutral-700/60 text-neutral-400 hover:text-neutral-200'
-                    }`}
-                  >
-                    1. Project Coordinator
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveHierarchyLevel(2)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                      activeHierarchyLevel === 2
-                        ? 'bg-cyan-950 border-cyan-700 text-cyan-300'
-                        : 'bg-neutral-800/60 border-neutral-700/60 text-neutral-400 hover:text-neutral-200'
-                    }`}
-                  >
-                    2. Project Manager
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveHierarchyLevel(3)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                      activeHierarchyLevel === 3
-                        ? 'bg-emerald-950 border-emerald-700 text-emerald-300'
-                        : 'bg-neutral-800/60 border-neutral-700/60 text-neutral-400 hover:text-neutral-200'
-                    }`}
-                  >
-                    3. Senior Engineer (RCC)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveHierarchyLevel(4)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                      activeHierarchyLevel === 4
-                        ? 'bg-indigo-950 border-indigo-700 text-indigo-300'
-                        : 'bg-neutral-800/60 border-neutral-700/60 text-neutral-400 hover:text-neutral-200'
-                    }`}
-                  >
-                    4. Senior Engineer (Finishes)
-                  </button>
+                  {teamMembers.map((member) => (
+                    <button
+                      key={member.id}
+                      type="button"
+                      onClick={() => setActiveHierarchyLevel(member.rank)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
+                        activeHierarchyLevel === member.rank
+                          ? 'bg-cyan-950 border-cyan-700 text-cyan-300'
+                          : 'bg-neutral-800/60 border-neutral-700/60 text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      {member.rank}. {member.title}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="w-full sm:w-64">
@@ -621,7 +491,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               Rank #{eng.rank}
                             </span>
                             <span className="block text-[10px] text-neutral-500 mt-1 font-mono">
-                              Step {eng.rank} of 4
+                              Step {eng.rank} of {teamMembers.length}
                             </span>
                           </td>
 
@@ -745,7 +615,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               <span>{eng.status}</span>
                             </span>
                             <div className="text-[9px] text-neutral-500 mt-2 font-mono">
-                              Shift: 08:00 - 18:00
+                              Approved project member
                             </div>
                           </td>
                         </tr>

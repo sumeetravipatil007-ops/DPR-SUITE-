@@ -3,7 +3,14 @@ import { getStoredProjects, normalizeProjectDrawings, saveProjects as saveToLoca
 
 export async function fetchProjectsFromServer(): Promise<Project[] | null> {
   try {
-    const res = await fetch('/api/projects');
+    const storedAuth = localStorage.getItem('dpr_auth_session');
+    let authorization = '';
+    try {
+      const parsed = storedAuth ? JSON.parse(storedAuth) : null;
+      if (parsed?.token) authorization = `Bearer ${parsed.token}`;
+    } catch {}
+
+    const res = await fetch('/api/projects', authorization ? { headers: { Authorization: authorization } } : undefined);
     if (!res.ok) return null;
     const json = await res.json();
     if (json.success && Array.isArray(json.data) && json.data.length > 0) {
