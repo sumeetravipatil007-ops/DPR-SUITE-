@@ -517,7 +517,7 @@ async function startServer() {
       }];
 
       await writeProjectsToStore(projects);
-      broadcastProjectUpdatedIds([project.id], { name: profile?.name || authUser.name, role: profile?.role || 'Engineer' });
+      broadcastProjectUpdated([project], { name: profile?.name || authUser.name, role: profile?.role || 'Engineer' });
       return res.json({ success: true, status: 'pending', project });
     } catch (err) {
       console.error('Error joining project:', err);
@@ -561,7 +561,7 @@ async function startServer() {
       }
 
       await writeProjectsToStore(projects);
-      broadcastProjectUpdatedIds([project.id], { name: authUser.name, role: authUser.role });
+      broadcastProjectUpdated([project], { name: authUser.name, role: authUser.role });
       return res.json({ success: true, project });
     } catch (err) {
       console.error('Error updating project member:', err);

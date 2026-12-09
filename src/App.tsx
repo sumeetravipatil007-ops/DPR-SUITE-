@@ -448,10 +448,27 @@ export default function App() {
             }
             const normalized = normalizeProjectDrawings(accessibleProjects);
             saveProjects(normalized);
-            setProjects(normalized);
+            setProjects((currentProjects) => {
+              const merged = [...currentProjects];
+              normalized.forEach((nextProject) => {
+                const existingIndex = merged.findIndex((project) => project.id === nextProject.id);
+                if (existingIndex >= 0) merged[existingIndex] = nextProject;
+                else merged.push(nextProject);
+              });
+              return merged.filter((project) =>
+                project.ownerUserId === currentUser?.id
+                || project.members?.some((member) => member.userId === currentUser?.id && member.status === 'approved')
+              );
+            });
             const updaterName = data.updater?.name || 'A site engineer';
+            const hasPendingRequest = accessibleProjects.some((project) =>
+              project.ownerUserId === currentUser?.id
+              && project.members?.some((member) => member.status === 'pending')
+            );
             setLiveSyncNotification({
-              message: `Live update from ${updaterName}`,
+              message: hasPendingRequest
+                ? `Join request waiting for approval from ${updaterName}`
+                : `Live update from ${updaterName}`,
               timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             });
             setTimeout(() => setLiveSyncNotification(null), 5000);
@@ -531,6 +548,36 @@ export default function App() {
       // who has the real data to come online and push — or they should re-login.
     });
   }, []);
+
+  // Periodically refresh project membership so pending join requests appear even after SSE reconnects.
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const refreshTimer = window.setInterval(() => {
+      fetchProjectsFromServer().then((serverProjects) => {
+        if (!serverProjects) return;
+        const accessible = serverProjects.filter((project) =>
+          project.ownerUserId === currentUser.id
+          || project.members?.some((member) => member.userId === currentUser.id && member.status === 'approved')
+        );
+        setProjects((currentProjects) => {
+          if (accessible.length === 0) {
+            setIsWorkspaceSetupOpen(true);
+            return currentProjects;
+          }
+          const merged = [...currentProjects];
+          accessible.forEach((nextProject) => {
+            const index = merged.findIndex((project) => project.id === nextProject.id);
+            if (index >= 0) merged[index] = nextProject;
+            else merged.push(nextProject);
+          });
+          return merged;
+        });
+      });
+    }, 5000);
+
+    return () => window.clearInterval(refreshTimer);
+  }, [currentUser]);
 
   // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = (updated: Project[]) => {
