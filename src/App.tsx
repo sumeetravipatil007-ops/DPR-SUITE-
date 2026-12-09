@@ -58,7 +58,7 @@ import { LoginModal } from './components/auth/LoginModal';
 import { UserProfileWidget } from './components/auth/UserProfileWidget';
 import { WorkspaceSetupModal } from './components/projects/WorkspaceSetupModal';
 
-import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2, LayoutDashboard, FileSpreadsheet } from 'lucide-react';
+import { ChevronDown, ChevronUp, Layers, ListFilter, Maximize2, FolderOpen, Users, Wifi, Radio, Bell, Menu, X, Compass, MapPin, Trash2, LayoutDashboard, FileSpreadsheet, KeyRound } from 'lucide-react';
 
 const getTodayDateKey = () => {
   const today = new Date();
@@ -257,6 +257,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => getStoredAuth()?.user || null);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(() => !getStoredAuth()?.user);
   const [isWorkspaceSetupOpen, setIsWorkspaceSetupOpen] = useState(false);
+  const [workspaceSetupMode, setWorkspaceSetupMode] = useState<'create' | 'join'>('create');
 
   useEffect(() => {
     verifyCurrentSession().then((user) => {
@@ -297,6 +298,7 @@ export default function App() {
           setIsWorkspaceSetupOpen(true);
         }
       } else {
+        setWorkspaceSetupMode('create');
         setIsWorkspaceSetupOpen(true);
       }
     });
@@ -1438,6 +1440,7 @@ export default function App() {
       <>
         <WorkspaceSetupModal
           isOpen={isWorkspaceSetupOpen}
+          initialMode={workspaceSetupMode}
           onCreateProject={handleCreateWorkspaceProject}
           onJoinProject={handleJoinWorkspaceProject}
         />
@@ -1534,6 +1537,17 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspaceSetupMode('join');
+              setIsWorkspaceSetupOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2 sm:px-3 py-1.5 text-xs font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20"
+          >
+            <KeyRound className="h-4 w-4 shrink-0" />
+            <span className="hidden sm:inline">Join Project</span>
+          </button>
           <UserProfileWidget
             currentUser={currentUser}
             onOpenLogin={() => setIsLoginModalOpen(true)}
@@ -2196,6 +2210,14 @@ export default function App() {
         selectedWallBoundary={selectedWallBoundary}
         unitScaleFactor={activeDrawing?.unitScaleFactor || 1}
         draft={rectificationDraft || undefined}
+      />
+
+      <WorkspaceSetupModal
+        isOpen={isWorkspaceSetupOpen}
+        initialMode={workspaceSetupMode}
+        onClose={() => setIsWorkspaceSetupOpen(false)}
+        onCreateProject={handleCreateWorkspaceProject}
+        onJoinProject={handleJoinWorkspaceProject}
       />
 
       {/* Engineer Authentication Modal */}

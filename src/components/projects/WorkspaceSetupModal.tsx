@@ -1,24 +1,35 @@
 import React, { useState } from 'react';
-import { Building2, KeyRound, Plus, Users } from 'lucide-react';
+import { Building2, KeyRound, Plus, Users, X } from 'lucide-react';
 
 interface WorkspaceSetupModalProps {
   isOpen: boolean;
+  onClose?: () => void;
+  initialMode?: 'create' | 'join';
   onCreateProject: (name: string, location: string, client: string) => Promise<void>;
   onJoinProject: (code: string) => Promise<string | null>;
 }
 
 export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
   isOpen,
+  initialMode = 'create',
+  onClose,
   onCreateProject,
   onJoinProject,
 }) => {
-  const [mode, setMode] = useState<'create' | 'join'>('create');
+  const [mode, setMode] = useState<'create' | 'join'>(initialMode);
   const [projectName, setProjectName] = useState('');
   const [location, setLocation] = useState('');
   const [client, setClient] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [message, setMessage] = useState('');
+
+  React.useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setMessage('');
+    }
+  }, [isOpen, initialMode]);
 
   if (!isOpen) return null;
 
@@ -48,11 +59,16 @@ export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
             <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-cyan-400">
               <Building2 className="h-5 w-5" />
             </div>
-            <div>
+            <div className="flex-1">
               <h2 className="font-semibold text-neutral-100">Set up your workspace</h2>
               <p className="mt-1 text-[11px] text-neutral-400">Create a project or join an approved team.</p>
             </div>
           </div>
+          {onClose && (
+            <button type="button" onClick={onClose} className="rounded-lg p-2 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200" aria-label="Close workspace setup">
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-2 p-4 pb-0">
