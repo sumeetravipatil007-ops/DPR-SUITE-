@@ -625,10 +625,10 @@ export default function App() {
   }, [currentUser]);
 
   // Save projects to storage and backend API with real-time broadcast
-  const updateProjectsState = (updated: Project[]) => {
+  const updateProjectsState = async (updated: Project[]): Promise<boolean> => {
     hasLocalProjectChanges.current = true;
     setProjects(updated);
-    syncProjectsToServer(
+    return syncProjectsToServer(
       updated,
       currentUser ? { name: currentUser.name, role: currentUser.role } : undefined,
       liveClientIdRef.current
@@ -2017,10 +2017,7 @@ export default function App() {
                     updatedAt: new Date().toISOString(),
                   };
                 });
-                hasLocalProjectChanges.current = true;
-                const saved = await syncProjectsToServer(updatedProjects);
-                if (saved) setProjects(updatedProjects);
-                return saved;
+                return updateProjectsState(updatedProjects);
               }}
             />
           )}
