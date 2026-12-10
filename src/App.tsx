@@ -23,7 +23,7 @@ import {
   saveProjects,
   setActiveProjectId as storeActiveProjectId,
 } from './utils/storage';
-import { fetchProjectsFromServer, syncProjectsToServer } from './utils/api';
+import { fetchProjectsFromServer, syncProjectsToServer, syncTakeoffToServer } from './utils/api';
 import { parseDxfString } from './utils/cadParser';
 import { suggestLayerColor } from './utils/dxfColors';
 import { SAMPLE_ARCHITECTURAL_DXF, SAMPLE_STRUCTURAL_DXF } from './utils/sampleDxfDrawings';
@@ -634,6 +634,33 @@ export default function App() {
     };
   }, [currentUser]);
 
+  // Save lightweight CAD takeoff (1-2 KB) without re-uploading full DXF drawings
+  const saveTakeoffState = async (
+    updated: Project[],
+    projectId: string,
+    floorId: string,
+    elements: ConstructionElement[],
+    dprRecords: DPRRecord[]
+  ): Promise<boolean> => {
+    hasLocalProjectChanges.current = true;
+    lastLocalMutationAtRef.current = Date.now();
+    pendingSyncCountRef.current += 1;
+    setProjects(updated);
+    try {
+      return await syncTakeoffToServer(projectId, updated, {
+        workArea: activeWorkArea,
+        floorId,
+        elements,
+        dprRecords,
+        updater: currentUser ? { name: currentUser.name, role: currentUser.role } : undefined,
+        clientId: liveClientIdRef.current,
+      });
+    } finally {
+      pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+      lastLocalMutationAtRef.current = Date.now();
+    }
+  };
+
   // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = async (updated: Project[]): Promise<boolean> => {
     hasLocalProjectChanges.current = true;
@@ -1151,7 +1178,7 @@ export default function App() {
     const updatedProjects = projects.map((project) => project.id === currentProject.id
       ? { ...setWorkAreaFloors(project, activeWorkArea, floors), dprRecords }
       : project);
-    updateProjectsState(updatedProjects);
+    saveTakeoffState(updatedProjects, currentProject.id, activeFloor.id, [element], [record]);
     if (activeFloor) {
       setActiveFloorId(activeFloor.id);
       sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, activeFloor.id);
@@ -1285,7 +1312,7 @@ export default function App() {
         ? { ...setWorkAreaFloors(project, activeWorkArea, updatedFloors), dprRecords: [...newRecords, ...project.dprRecords] }
         : project
       );
-      updateProjectsState(updatedProjects);
+      saveTakeoffState(updatedProjects, currentProject.id, targetFloor.id, [element], newRecords);
       setActiveFloorId(targetFloor.id);
       sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, targetFloor.id);
       sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, targetFloor.name);
@@ -1363,7 +1390,7 @@ export default function App() {
         ? { ...setWorkAreaFloors(project, activeWorkArea, updatedFloors), dprRecords: [record, ...project.dprRecords] }
         : project
     );
-    updateProjectsState(updatedProjects);
+    saveTakeoffState(updatedProjects, currentProject.id, targetFloor.id, [element], [record]);
     setActiveFloorId(targetFloor.id);
     sessionStorage.setItem(`dpr_active_floor_${currentProject.id}_${activeWorkArea}`, targetFloor.id);
     sessionStorage.setItem(`dpr_active_floor_name_${currentProject.id}_${activeWorkArea}`, targetFloor.name);

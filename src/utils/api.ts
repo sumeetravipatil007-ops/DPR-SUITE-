@@ -65,6 +65,41 @@ export async function syncProjectsToServer(
   }
 }
 
+export async function syncTakeoffToServer(
+  projectId: string,
+  allProjects: Project[],
+  payload: {
+    workArea: string;
+    floorId: string;
+    elements: any[];
+    dprRecords: any[];
+    updater?: { name: string; role: string };
+    clientId?: string;
+  }
+): Promise<boolean> {
+  saveToLocalStorage(allProjects);
+
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/takeoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 404) {
+      return syncProjectsToServer(allProjects, payload.updater, payload.clientId);
+    }
+    const result = await readApiJson(res) as { success?: boolean; error?: string };
+    if (!res.ok || result.success !== true) {
+      console.error('Could not sync CAD takeoff to backend:', result.error || `HTTP ${res.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Could not sync CAD takeoff to backend:', err);
+    return false;
+  }
+}
+
 export async function verifyDxfOnServer(dxfString: string, fileName: string) {
   try {
     const res = await fetch('/api/cad/parse-dxf', {

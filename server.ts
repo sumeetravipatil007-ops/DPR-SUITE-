@@ -812,6 +812,71 @@ async function startServer() {
     res.json({ success: true, data: newRecord });
   });
 
+  // POST /api/projects/:id/takeoff - atomic lightweight CAD takeoff sync (no full DXF re-upload)
+  app.post('/api/projects/:id/takeoff', async (req: Request, res: Response) => {
+    try {
+      const projects = await readProjectsFromStore();
+      const projectIndex = projects.findIndex((p: any) => p.id === req.params.id);
+      if (projectIndex === -1) {
+        return res.status(404).json({ success: false, error: 'Project not found.' });
+      }
+
+      const {
+        workArea = 'finishing',
+        floorId,
+        elements = [],
+        dprRecords = [],
+        updater,
+        clientId,
+      } = req.body || {};
+
+      if (!floorId || (!Array.isArray(elements) && !Array.isArray(dprRecords))) {
+        return res.status(400).json({ success: false, error: 'Invalid takeoff payload.' });
+      }
+
+      const project = projects[projectIndex];
+      const upsertElements = (floorList: any[]) =>
+        (Array.isArray(floorList) ? floorList : []).map((flr: any) => {
+          if (flr.id !== floorId) return flr;
+          const nextElements = [...(Array.isArray(flr.elements) ? flr.elements : [])];
+          for (const el of elements) {
+            if (!el?.id) continue;
+            const idx = nextElements.findIndex((item: any) => item.id === el.id);
+            if (idx >= 0) nextElements[idx] = el;
+            else nextElements.push(el);
+          }
+          return { ...flr, elements: nextElements };
+        });
+
+      if (project.floorsByWorkArea && project.floorsByWorkArea[workArea]) {
+        project.floorsByWorkArea[workArea] = upsertElements(project.floorsByWorkArea[workArea]);
+      }
+      if (workArea === 'finishing' && Array.isArray(project.floors)) {
+        project.floors = project.floorsByWorkArea?.finishing || upsertElements(project.floors);
+      }
+
+      const existingRecords = Array.isArray(project.dprRecords) ? project.dprRecords : [];
+      const incomingIds = new Set((dprRecords || []).map((r: any) => r?.id).filter(Boolean));
+      project.dprRecords = [
+        ...(dprRecords || []),
+        ...existingRecords.filter((r: any) => !incomingIds.has(r?.id)),
+      ];
+      project.updatedAt = new Date().toISOString();
+
+      await writeProjectsToStore(projects);
+      broadcastProjectUpdated(
+        [project],
+        updater || { name: dprRecords?.[0]?.engineerName || 'Site Engineer', role: 'DPR Execution' },
+        clientId
+      );
+
+      return res.json({ success: true, count: project.dprRecords.length });
+    } catch (err) {
+      console.error('Error saving CAD takeoff to persistent storage:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save CAD takeoff.' });
+    }
+  });
+
   // POST /api/cad/parse-dxf - server-side high precision DXF parser & geometric analysis
   app.post('/api/cad/parse-dxf', (req: Request, res: Response) => {
     const { dxfString, fileName, units = 'm' } = req.body;
