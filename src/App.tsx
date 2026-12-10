@@ -569,12 +569,22 @@ export default function App() {
     });
   }, []);
 
+  const pendingSyncCountRef = useRef(0);
+  const lastLocalMutationAtRef = useRef(0);
+
   useEffect(() => {
     if (!currentUser) return;
 
     const reconcileProjects = () => {
+      if (pendingSyncCountRef.current > 0 || Date.now() - lastLocalMutationAtRef.current < 8000) {
+        return;
+      }
+      const startedAt = Date.now();
       fetchProjectsFromServer().then((serverProjects) => {
         if (!serverProjects) return;
+        if (pendingSyncCountRef.current > 0 || lastLocalMutationAtRef.current > startedAt) {
+          return;
+        }
 
         const accessible = serverProjects.filter((project) =>
           project.ownerUserId === currentUser.id
@@ -627,12 +637,19 @@ export default function App() {
   // Save projects to storage and backend API with real-time broadcast
   const updateProjectsState = async (updated: Project[]): Promise<boolean> => {
     hasLocalProjectChanges.current = true;
+    lastLocalMutationAtRef.current = Date.now();
+    pendingSyncCountRef.current += 1;
     setProjects(updated);
-    return syncProjectsToServer(
-      updated,
-      currentUser ? { name: currentUser.name, role: currentUser.role } : undefined,
-      liveClientIdRef.current
-    );
+    try {
+      return await syncProjectsToServer(
+        updated,
+        currentUser ? { name: currentUser.name, role: currentUser.role } : undefined,
+        liveClientIdRef.current
+      );
+    } finally {
+      pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+      lastLocalMutationAtRef.current = Date.now();
+    }
   };
 
   const handleSelectActiveProject = (id: string) => {

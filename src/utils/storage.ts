@@ -79,7 +79,6 @@ export function serializeProjects(projects: Project[]): string {
   return JSON.stringify(projects, function (key, value) {
     if (
       key === 'spatialIndex' ||
-      key === 'cadHighlightGeometry' ||
       key === 'pointMap'
     ) {
       return undefined;
