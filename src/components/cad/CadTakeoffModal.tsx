@@ -31,9 +31,17 @@ interface CadTakeoffModalProps {
     remarks: string;
     quantity: number;
     unit: 'm' | 'm²' | 'm³';
+    workDate: string;
     blockworkEntries?: BlockworkProgress[];
   }) => void;
 }
+
+const getLocalDate = () => {
+  const date = new Date();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+};
 
 export const CadTakeoffModal: React.FC<CadTakeoffModalProps> = ({
   draft,
@@ -48,6 +56,7 @@ export const CadTakeoffModal: React.FC<CadTakeoffModalProps> = ({
   const [thickness, setThickness] = useState(0.23);
   const [subcontractorName, setSubcontractorName] = useState('');
   const [remarks, setRemarks] = useState('');
+  const [workDate, setWorkDate] = useState(getLocalDate);
   const [blockworkStyle, setBlockworkStyle] = useState<'full' | 'staged'>('full');
   const [blockworkTotalHeight, setBlockworkTotalHeight] = useState(2.8);
   const [lowerHeightReached, setLowerHeightReached] = useState(1.2);
@@ -90,6 +99,7 @@ export const CadTakeoffModal: React.FC<CadTakeoffModalProps> = ({
     setThickness(draft.estimatedThickness > 0 ? draft.estimatedThickness : 0.23);
     setSubcontractorName('');
     setRemarks('');
+    setWorkDate(getLocalDate());
     if (draft.mode === 'wall' && draft.activity === 'Brickwork') {
       const totals = getBlockworkTotals(blockworkHistory);
       const initialTotal = totals.totalWallHeight > 0 ? totals.totalWallHeight : nextDepth || 2.8;
@@ -175,11 +185,11 @@ export const CadTakeoffModal: React.FC<CadTakeoffModalProps> = ({
         entries.push({ ...common, stage: 'upper', height: upperHeightToday });
       }
       if (!entries.length) return;
-      onSave({ draft, activity, depth, thickness, subcontractorName, remarks, quantity: calculation.quantity, unit: 'm³', blockworkEntries: entries });
+      onSave({ draft, activity, depth, thickness, subcontractorName, remarks, quantity: calculation.quantity, unit: 'm³', workDate, blockworkEntries: entries });
       return;
     }
     // Full wall direct takeoff
-    onSave({ draft, activity, depth, thickness, subcontractorName, remarks, quantity: calculation.quantity, unit: calculation.unit });
+    onSave({ draft, activity, depth, thickness, subcontractorName, remarks, quantity: calculation.quantity, unit: calculation.unit, workDate });
   };
 
   const isStaged = isBlockworkTakeoff && blockworkStyle === 'staged';
@@ -217,6 +227,14 @@ export const CadTakeoffModal: React.FC<CadTakeoffModalProps> = ({
 
           {isBlockworkTakeoff ? (
             <div className="space-y-3 rounded border border-neutral-800 bg-neutral-950 p-3">
+              <label className="block text-xs text-neutral-400">Date work was completed
+                <input
+                  type="date"
+                  value={workDate}
+                  onChange={(event) => setWorkDate(event.target.value)}
+                  className="mt-1 w-full rounded border border-neutral-700 bg-neutral-900 px-3 py-2 text-neutral-100"
+                />
+              </label>
               <div className="flex items-center justify-between pb-1 border-b border-neutral-800">
                 <span className="text-xs font-semibold text-neutral-200">Block Work Masonry Mode</span>
                 <div className="flex gap-1">

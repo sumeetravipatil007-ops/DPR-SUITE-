@@ -35,6 +35,7 @@ if (!fs.existsSync(DATA_DIR)) {
 interface SyncClient {
   id: string;
   res: Response;
+  userId?: string;
   userName?: string;
   userRole?: string;
 }
@@ -71,7 +72,21 @@ function broadcastProjectUpdated(
   updater: { name: string; role: string },
   excludeClientId?: string
 ): void {
-  broadcastProjectUpdatedIds(projects.map((project) => project.id), updater, excludeClientId);
+  const timestamp = new Date().toISOString();
+  syncClients.forEach((client) => {
+    if (excludeClientId && client.id === excludeClientId) return;
+    const accessible = client.userId
+      ? projects.filter((project) => project.ownerUserId === client.userId
+        || project.members?.some((member: any) => member.userId === client.userId && member.status === 'approved'))
+      : [];
+    if (accessible.length === 0) return;
+    const projectIds = accessible.map((project) => project.id);
+    try {
+      client.res.write(`event: PROJECT_UPDATED\ndata: ${JSON.stringify({ projects: accessible, projectIds, updater, timestamp })}\n\n`);
+    } catch (err) {
+      console.warn('Error writing project update to client:', err);
+    }
+  });
 }
 
 function broadcastProjectUpdatedIds(
@@ -437,12 +452,14 @@ async function startServer() {
     }
 
     const clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const userName = (req.query.userName as string) || undefined;
-    const userRole = (req.query.userRole as string) || undefined;
+    const authUser = getAuthenticatedUser(req);
+    const userName = authUser?.name || undefined;
+    const userRole = authUser?.role || undefined;
 
     const client: SyncClient = {
       id: clientId,
       res,
+      userId: authUser?.id,
       userName,
       userRole,
     };

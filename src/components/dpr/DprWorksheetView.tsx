@@ -1,3 +1,9 @@
+const getLocalDate = () => {
+  const date = new Date();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+};
 import React, { useState, useMemo } from 'react';
 import { ConstructionActivityType, DPRRecord, FINISHING_ACTIVITY_SEQUENCE, Project, WorkArea } from '../../types/project';
 import {
@@ -47,6 +53,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
 
   // Editing state
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+    const [editDate, setEditDate] = useState('');
   const [editQuantity, setEditQuantity] = useState<number>(0);
   const [editRemarks, setEditRemarks] = useState<string>('');
   const [editStatus, setEditStatus] = useState<DPRRecord['status']>('Completed');
@@ -54,7 +61,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
   // Manual Add Modal State
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
-  const [newDate, setNewDate] = useState(new Date().toISOString().split('T')[0]);
+  const [newDate, setNewDate] = useState(getLocalDate());
   const [newFloorId, setNewFloorId] = useState(project.floors[0]?.id || '');
   const [newElementId, setNewElementId] = useState('');
   const [newGridAxis, setNewGridAxis] = useState('');
@@ -159,6 +166,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
 
   const handleStartEdit = (rec: DPRRecord) => {
     setEditingRecordId(rec.id);
+      setEditDate(rec.date);
     setEditQuantity(rec.quantity);
     setEditRemarks(rec.remarks);
     setEditStatus(rec.status);
@@ -169,6 +177,7 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
       if (r.id === id) {
         return {
           ...r,
+                    date: editDate,
           quantity: Number(editQuantity),
           remarks: editRemarks,
           status: editStatus,
@@ -439,7 +448,14 @@ export const DprWorksheetView: React.FC<DprWorksheetViewProps> = ({
                     </td>
 
                     <td className="py-2.5 px-3 text-neutral-300 font-sans tabular-nums whitespace-nowrap">
-                      {rec.date}
+                      {isEditing ? (
+                        <input
+                          type="date"
+                          value={editDate}
+                          onChange={(event) => setEditDate(event.target.value)}
+                          className="w-32 rounded border border-cyan-500 bg-neutral-950 px-1.5 py-1 text-xs text-neutral-100"
+                        />
+                      ) : rec.date}
                     </td>
 
                     <td className="py-2.5 px-3 text-neutral-300 font-sans truncate max-w-[140px]">

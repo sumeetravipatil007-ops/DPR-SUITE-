@@ -419,10 +419,9 @@ export default function App() {
     let reconnectTimer: any = null;
 
     const connectLiveSync = () => {
-      const userParams = currentUser
-        ? `?userName=${encodeURIComponent(currentUser.name)}&userRole=${encodeURIComponent(currentUser.role)}`
-        : '';
-      eventSource = new EventSource(`/api/sync/events${userParams}`);
+      const sessionToken = getStoredAuth()?.token;
+      const authQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+      eventSource = new EventSource(`/api/sync/events${authQuery}`);
       let latestProjectRefresh = 0;
 
       eventSource.addEventListener('CONNECTED', (e) => {
@@ -1152,6 +1151,7 @@ export default function App() {
     remarks: string;
     quantity: number;
     unit: 'm' | 'm²' | 'm³';
+    workDate: string;
     blockworkEntries?: BlockworkProgress[];
   }) => {
     if (!currentProject) return;
@@ -1202,7 +1202,7 @@ export default function App() {
         createdAt: existingElement?.createdAt || now,
         updatedAt: now,
       };
-      const today = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+      const workDate = input.workDate;
       const existingStageRecords = currentProject.dprRecords.filter((record) =>
         record.workArea === activeWorkArea && record.floorId === targetFloor.id &&
         record.wallBoundaryId === wallBoundaryId && record.blockworkProgress
@@ -1238,7 +1238,7 @@ export default function App() {
           slNo: activeWorkAreaRecords.length + index + 1,
           id: `dpr_${Date.now()}_${index}`,
           workArea: activeWorkArea,
-          date: today,
+          date: workDate,
           projectId: currentProject.id,
           projectName: currentProject.name,
           floorId: targetFloor.id,
@@ -1320,7 +1320,7 @@ export default function App() {
       slNo: activeWorkAreaRecords.length + 1,
       id: `dpr_${Date.now()}`,
       workArea: activeWorkArea,
-      date: now.split('T')[0],
+      date: input.workDate,
       projectId: currentProject.id,
       projectName: currentProject.name,
       floorId: targetFloor.id,
